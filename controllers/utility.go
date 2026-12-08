@@ -1,7 +1,6 @@
 package controllers
 
 import (
-	"fmt"
 	"time"
 
 	capi "sigs.k8s.io/cluster-api/api/core/v1beta2"
@@ -28,6 +27,13 @@ const (
 
 	// helmReleaseNamespaceAnnotation is the annotation containing the chart release namespace
 	helmReleaseNamespaceAnnotation = "meta.helm.sh/release-namespace"
+
+	// fluxHelmReleaseNameLabel and fluxHelmReleaseNamespaceLabel are set by Flux's helm-controller on
+	// every object it renders, pointing at the owning HelmRelease. They're needed because the Helm
+	// release name/namespace annotations don't match the HelmRelease's own name/namespace when it
+	// sets spec.targetNamespace or spec.releaseName.
+	fluxHelmReleaseNameLabel      = "helm.toolkit.fluxcd.io/name"
+	fluxHelmReleaseNamespaceLabel = "helm.toolkit.fluxcd.io/namespace"
 
 	// fluxLabel is the label for checking if the cluster is created via git-ops
 	fluxLabel = "kustomize.toolkit.fluxcd.io/name"
@@ -63,6 +69,10 @@ func hasChartAnnotations(cluster *capi.Cluster) bool {
 	return nameOK && namespaceOK && releaseName != "" && releaseNamespace != ""
 }
 
+func hasHelmReleaseLabels(cluster *capi.Cluster) bool {
+	return cluster.Labels[fluxHelmReleaseNameLabel] != "" && cluster.Labels[fluxHelmReleaseNamespaceLabel] != ""
+}
+
 func getClusterAppNamespacedName(cluster *capi.Cluster) client.ObjectKey {
 	return client.ObjectKey{
 		Name:      cluster.Annotations[helmReleaseNameAnnotation],
@@ -70,9 +80,14 @@ func getClusterAppNamespacedName(cluster *capi.Cluster) client.ObjectKey {
 	}
 }
 
-func getDefaultAppNamespacedName(cluster *capi.Cluster) client.ObjectKey {
-	return client.ObjectKey{
-		Name:      fmt.Sprintf("%s-default-apps", cluster.Name),
-		Namespace: cluster.Annotations[helmReleaseNamespaceAnnotation],
+// getClusterHelmReleaseNamespacedName returns the HelmRelease that rendered the cluster,
+// preferring the Flux origin labels and falling back to the Helm release annotations.
+func getClusterHelmReleaseNamespacedName(cluster *capi.Cluster) client.ObjectKey {
+	if hasHelmReleaseLabels(cluster) {
+		return client.ObjectKey{
+			Name:      cluster.Labels[fluxHelmReleaseNameLabel],
+			Namespace: cluster.Labels[fluxHelmReleaseNamespaceLabel],
+		}
 	}
+	return getClusterAppNamespacedName(cluster)
 }

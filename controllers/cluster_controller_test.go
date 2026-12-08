@@ -503,7 +503,7 @@ func TestClusterAppDeletion(t *testing.T) {
 					},
 				},
 				{
-					expectedDeletion: true,
+					expectedDeletion: false,
 					app: &gsapplication.App{
 						ObjectMeta: metav1.ObjectMeta{
 							Name:      "test-default-apps",
@@ -590,6 +590,8 @@ func TestClusterAppDeletion(t *testing.T) {
 }
 
 func TestClusterHelmReleaseDeletion(t *testing.T) {
+	const hrTargetNamespace = "org-test"
+
 	testCases := []struct {
 		name                    string
 		expectedClusterDeletion bool
@@ -642,7 +644,7 @@ func TestClusterHelmReleaseDeletion(t *testing.T) {
 					},
 				},
 				{
-					expectedDeletion: true,
+					expectedDeletion: false,
 					hr: &helmv2.HelmRelease{
 						ObjectMeta: metav1.ObjectMeta{
 							Name:      "test-default-apps",
@@ -654,6 +656,46 @@ func TestClusterHelmReleaseDeletion(t *testing.T) {
 								"test.giantswarm.io/keep",
 							},
 						},
+					},
+				},
+			},
+		},
+		// HelmRelease with spec.targetNamespace: Helm annotations point at the
+		// "<targetNamespace>-<name>" release, so the HelmRelease is found via the Flux labels
+		{
+			name:                    "case 0b - helmrelease with targetNamespace delete",
+			expectedClusterDeletion: false,
+
+			cluster: &capi.Cluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test",
+					Namespace: hrTargetNamespace,
+					CreationTimestamp: metav1.Time{
+						Time: time.Now().Add(-defaultTTL),
+					},
+					Labels: map[string]string{
+						fluxHelmReleaseNameLabel:      "test",
+						fluxHelmReleaseNamespaceLabel: "flux-system",
+					},
+					Annotations: map[string]string{
+						helmReleaseNameAnnotation:      hrTargetNamespace + "-test",
+						helmReleaseNamespaceAnnotation: hrTargetNamespace,
+					},
+				},
+			},
+			helmReleases: []struct {
+				hr               *helmv2.HelmRelease
+				expectedDeletion bool
+			}{
+				{
+					expectedDeletion: true,
+					hr: &helmv2.HelmRelease{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:       "test",
+							Namespace:  "flux-system",
+							Finalizers: []string{"test.giantswarm.io/keep"},
+						},
+						Spec: helmv2.HelmReleaseSpec{TargetNamespace: hrTargetNamespace},
 					},
 				},
 			},
@@ -1018,110 +1060,6 @@ func TestClusterOCIRepositoryFluxManagedIsKept(t *testing.T) {
 	}
 	if gotOci.DeletionTimestamp != nil {
 		t.Errorf("expected Flux-managed OCIRepository to be kept")
-	}
-}
-
-// TestClusterOCIRepositoryDeletionForDefaultApps covers OCIRepository cleanup for the
-// <cluster>-default-apps HelmRelease, independently from the primary release's own.
-func TestClusterOCIRepositoryDeletionForDefaultApps(t *testing.T) {
-	cluster := &capi.Cluster{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test",
-			Namespace: "default",
-			CreationTimestamp: metav1.Time{
-				Time: time.Now().Add(-defaultTTL),
-			},
-			Annotations: map[string]string{
-				helmReleaseNameAnnotation:      "test",
-				helmReleaseNamespaceAnnotation: "default",
-			},
-			Finalizers: []string{
-				"operatorkit.giantswarm.io/cluster-operator-cluster-controller",
-			},
-		},
-	}
-	hr := &helmv2.HelmRelease{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test",
-			Namespace: "default",
-			Labels: map[string]string{
-				label.Cluster: "test",
-			},
-			Finalizers: []string{
-				"test.giantswarm.io/keep",
-			},
-		},
-		Spec: helmv2.HelmReleaseSpec{
-			ChartRef: &helmv2.CrossNamespaceSourceReference{
-				Kind: "OCIRepository",
-				Name: "test-chart",
-			},
-		},
-	}
-	defaultAppsHr := &helmv2.HelmRelease{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-default-apps",
-			Namespace: "default",
-			Labels: map[string]string{
-				label.Cluster: "test",
-			},
-			Finalizers: []string{
-				"test.giantswarm.io/keep",
-			},
-		},
-		Spec: helmv2.HelmReleaseSpec{
-			ChartRef: &helmv2.CrossNamespaceSourceReference{
-				Kind: "OCIRepository",
-				Name: "default-apps-chart",
-			},
-		},
-	}
-	oci := &sourcev1.OCIRepository{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-chart",
-			Namespace: "default",
-			Finalizers: []string{
-				"test.giantswarm.io/keep",
-			},
-		},
-	}
-	defaultAppsOci := &sourcev1.OCIRepository{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "default-apps-chart",
-			Namespace: "default",
-			Finalizers: []string{
-				"test.giantswarm.io/keep",
-			},
-		},
-	}
-
-	fakeClient := fake.NewClientBuilder().WithScheme(fakeScheme).WithObjects(cluster, hr, defaultAppsHr, oci, defaultAppsOci).Build()
-	r := &ClusterReconciler{
-		Client:   fakeClient,
-		Scheme:   fakeScheme,
-		Log:      ctrl.Log.WithName("fake"),
-		recorder: record.NewFakeRecorder(1),
-	}
-	ctx := context.TODO()
-	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: cluster.GetName(), Namespace: cluster.GetNamespace()}})
-	if err != nil {
-		t.Error(err)
-	}
-
-	gotOci := &sourcev1.OCIRepository{}
-	if err := fakeClient.Get(ctx, types.NamespacedName{Name: "test-chart", Namespace: "default"}, gotOci); err != nil {
-		t.Error(err)
-	}
-	if gotOci.DeletionTimestamp == nil {
-		t.Errorf("expected primary release's OCIRepository to be deleted")
-	}
-
-	gotDefaultAppsOci := &sourcev1.OCIRepository{}
-	if err := fakeClient.Get(ctx, types.NamespacedName{Name: "default-apps-chart", Namespace: "default"}, gotDefaultAppsOci); err != nil {
-		t.Error(err)
-	}
-	if gotDefaultAppsOci.DeletionTimestamp == nil {
-		t.Errorf("expected default-apps release's OCIRepository to be deleted")
 	}
 }
 

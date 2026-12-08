@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Find the HelmRelease of a cluster through the Flux origin labels, so clusters whose HelmRelease sets a target namespace or release name are cleaned up.
+
 ## [0.12.0] - 2026-09-16
 
 ### Added

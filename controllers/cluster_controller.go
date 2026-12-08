@@ -168,24 +168,29 @@ func deleteVintageCluster(ctx context.Context, log logr.Logger, client ctrlclien
 
 // deleteClusterApp tears down the release that provisions the cluster's workload,
 // whether it's still App-operator managed (App CR) or has moved to being managed
-// directly by Flux (HelmRelease). Both are looked up by the same Helm release
-// name/namespace annotations on the Cluster, since either mechanism stamps them.
+// directly by Flux (HelmRelease). The App CR is looked up by the Helm release
+// name/namespace annotations; the HelmRelease by the Flux origin labels, falling
+// back to the annotations.
 // TODO(cluster-cleaner): once every cluster has migrated off App CRs, drop the App path.
 func deleteClusterApp(ctx context.Context, log logr.Logger, client ctrlclient.Client, cluster *capi.Cluster) error {
 	// CAPI-based cluster but without Helm annotation? weird! should not happen; if do, we have log it
-	if !hasChartAnnotations(cluster) {
+	if !hasChartAnnotations(cluster) && !hasHelmReleaseLabels(cluster) {
 		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
 		log.Info("Chart annotation not found for CAPI-based cluster. Cluster will be ignored for deletion")
 		return nil
 	}
 
-	result, err := deleteRelease[gsapplication.App, *gsapplication.App](ctx, log, client, cluster, "App")
-	if err != nil {
-		return err
+	result := releaseNotFound
+	var err error
+	if hasChartAnnotations(cluster) && !hasHelmReleaseLabels(cluster) {
+		result, err = deleteRelease[gsapplication.App, *gsapplication.App](ctx, log, client, cluster, "App", getClusterAppNamespacedName(cluster))
+		if err != nil {
+			return err
+		}
 	}
 	if result == releaseNotFound {
 		// no App CR - the cluster's release may be managed by a Flux HelmRelease instead
-		result, err = deleteRelease[helmv2.HelmRelease, *helmv2.HelmRelease](ctx, log, client, cluster, "HelmRelease")
+		result, err = deleteRelease[helmv2.HelmRelease, *helmv2.HelmRelease](ctx, log, client, cluster, "HelmRelease", getClusterHelmReleaseNamespacedName(cluster))
 		if err != nil {
 			return err
 		}
@@ -236,13 +241,12 @@ type releasePtr[T any] interface {
 	ctrlclient.Object
 }
 
-// deleteRelease looks up the release CR of kind T at the cluster's Helm release
-// name/namespace annotations. It skips it if GitOps-managed (Flux Kustomize label),
+// deleteRelease looks up the release CR of kind T at key. It skips it if GitOps-managed (Flux Kustomize label),
 // otherwise deletes it along with its "<cluster>-default-apps" counterpart of the
 // same kind. The same rules apply regardless of kind - only the CR type differs.
-func deleteRelease[T any, PT releasePtr[T]](ctx context.Context, log logr.Logger, c ctrlclient.Client, cluster *capi.Cluster, kind string) (releaseResult, error) {
+func deleteRelease[T any, PT releasePtr[T]](ctx context.Context, log logr.Logger, c ctrlclient.Client, cluster *capi.Cluster, kind string, key ctrlclient.ObjectKey) (releaseResult, error) {
 	obj := PT(new(T))
-	if err := c.Get(ctx, getClusterAppNamespacedName(cluster), obj); err != nil {
+	if err := c.Get(ctx, key, obj); err != nil {
 		if apierrors.IsNotFound(err) {
 			return releaseNotFound, nil
 		}
@@ -267,7 +271,7 @@ func deleteRelease[T any, PT releasePtr[T]](ctx context.Context, log logr.Logger
 
 	// delete the default-apps counterpart for the cluster
 	defaultObj := PT(new(T))
-	if err := c.Get(ctx, getDefaultAppNamespacedName(cluster), defaultObj); err != nil {
+	if err := c.Get(ctx, getDefaultAppNamespacedName(cluster, obj.GetNamespace()), defaultObj); err != nil {
 		if apierrors.IsNotFound(err) {
 			return releaseDeleted, nil
 		}

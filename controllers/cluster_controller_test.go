@@ -590,6 +590,8 @@ func TestClusterAppDeletion(t *testing.T) {
 }
 
 func TestClusterHelmReleaseDeletion(t *testing.T) {
+	const hrTargetNamespace = "org-test"
+
 	testCases := []struct {
 		name                    string
 		expectedClusterDeletion bool
@@ -654,6 +656,46 @@ func TestClusterHelmReleaseDeletion(t *testing.T) {
 								"test.giantswarm.io/keep",
 							},
 						},
+					},
+				},
+			},
+		},
+		// HelmRelease with spec.targetNamespace: Helm annotations point at the
+		// "<targetNamespace>-<name>" release, so the HelmRelease is found via the Flux labels
+		{
+			name:                    "case 0b - helmrelease with targetNamespace delete",
+			expectedClusterDeletion: false,
+
+			cluster: &capi.Cluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test",
+					Namespace: hrTargetNamespace,
+					CreationTimestamp: metav1.Time{
+						Time: time.Now().Add(-defaultTTL),
+					},
+					Labels: map[string]string{
+						fluxHelmReleaseNameLabel:      "test",
+						fluxHelmReleaseNamespaceLabel: "flux-system",
+					},
+					Annotations: map[string]string{
+						helmReleaseNameAnnotation:      hrTargetNamespace + "-test",
+						helmReleaseNamespaceAnnotation: hrTargetNamespace,
+					},
+				},
+			},
+			helmReleases: []struct {
+				hr               *helmv2.HelmRelease
+				expectedDeletion bool
+			}{
+				{
+					expectedDeletion: true,
+					hr: &helmv2.HelmRelease{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:       "test",
+							Namespace:  "flux-system",
+							Finalizers: []string{"test.giantswarm.io/keep"},
+						},
+						Spec: helmv2.HelmReleaseSpec{TargetNamespace: hrTargetNamespace},
 					},
 				},
 			},

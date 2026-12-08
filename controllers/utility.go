@@ -1,7 +1,6 @@
 package controllers
 
 import (
-	"fmt"
 	"time"
 
 	capi "sigs.k8s.io/cluster-api/api/core/v1beta2"
@@ -91,11 +90,4 @@ func getClusterHelmReleaseNamespacedName(cluster *capi.Cluster) client.ObjectKey
 		}
 	}
 	return getClusterAppNamespacedName(cluster)
-}
-
-func getDefaultAppNamespacedName(cluster *capi.Cluster, namespace string) client.ObjectKey {
-	return client.ObjectKey{
-		Name:      fmt.Sprintf("%s-default-apps", cluster.Name),
-		Namespace: namespace,
-	}
 }

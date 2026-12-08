@@ -241,9 +241,9 @@ type releasePtr[T any] interface {
 	ctrlclient.Object
 }
 
-// deleteRelease looks up the release CR of kind T at key. It skips it if GitOps-managed (Flux Kustomize label),
-// otherwise deletes it along with its "<cluster>-default-apps" counterpart of the
-// same kind. The same rules apply regardless of kind - only the CR type differs.
+// deleteRelease looks up the release CR of kind T at key. It skips it if GitOps-managed
+// (Flux Kustomize label), otherwise deletes it. The same rules apply regardless of
+// kind - only the CR type differs.
 func deleteRelease[T any, PT releasePtr[T]](ctx context.Context, log logr.Logger, c ctrlclient.Client, cluster *capi.Cluster, kind string, key ctrlclient.ObjectKey) (releaseResult, error) {
 	obj := PT(new(T))
 	if err := c.Get(ctx, key, obj); err != nil {
@@ -268,21 +268,6 @@ func deleteRelease[T any, PT releasePtr[T]](ctx context.Context, log logr.Logger
 		return releaseErrored, err
 	}
 	deleteChartRefOCIRepository(ctx, log, c, cluster, obj)
-
-	// delete the default-apps counterpart for the cluster
-	defaultObj := PT(new(T))
-	if err := c.Get(ctx, getDefaultAppNamespacedName(cluster, obj.GetNamespace()), defaultObj); err != nil {
-		if apierrors.IsNotFound(err) {
-			return releaseDeleted, nil
-		}
-		log.Error(err, fmt.Sprintf("unable to get default-apps %s for cluster", kind))
-		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
-		return releaseErrored, err
-	}
-	if err := deleteReleaseObj(ctx, log, c, cluster, kind, defaultObj); err != nil {
-		return releaseErrored, err
-	}
-	deleteChartRefOCIRepository(ctx, log, c, cluster, defaultObj)
 
 	return releaseDeleted, nil
 }

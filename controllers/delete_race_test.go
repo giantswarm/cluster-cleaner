@@ -211,7 +211,8 @@ func withoutKeepRules(cluster *capi.Cluster) {
 }
 
 // A keep rule the cache has not seen must stop the cleaner before it removes the first
-// label, or the cluster stays without the protection of the Kyverno policy.
+// label, or the cluster stays without the protection of the Kyverno policy. The pass reads
+// the Cluster from the API server at its start, so the rule is seen there.
 func TestDeleteRaceKeepRuleUnseenByCacheKeepsTheLabels(t *testing.T) {
 	vintage := protectedCluster()
 	vintage.Labels = protected(map[string]string{clusterOperatorVersion: testVintageVersion})
@@ -264,9 +265,19 @@ func TestDeleteRaceReleaseDeletedBySomeoneElseInTheWindowIsNotAdopted(t *testing
 	if res.err != nil {
 		t.Errorf("expected no error, got %v", res.err)
 	}
+	if hasAnnotation(get(t, store, hr), releaseDeletedByCleanerAnnotation) {
+		t.Error("expected the release not to be annotated as the cleaner's own: it stopped before touching it")
+	}
+	// the next pass must not adopt the deletion either
+	reconcileOnce(store, get(t, store, cluster).(*capi.Cluster), reconcileOptions{})
 	if markedByCleaner(get(t, store, cluster).(*capi.Cluster)) {
 		t.Error("expected the Cluster not to be marked: someone else deleted the release")
 	}
+}
+
+func hasAnnotation(obj ctrlclient.Object, key string) bool {
+	_, ok := obj.GetAnnotations()[key]
+	return ok
 }
 
 func TestDeleteRaceReleaseLabelledInTheWindowWhileSwitchedOffIsKept(t *testing.T) {

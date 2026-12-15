@@ -226,18 +226,6 @@ func deleteVintageCluster(ctx context.Context, log logr.Logger, client ctrlclien
 		log.Info(fmt.Sprintf("%s. Cluster will be ignored for deletion", reason))
 		return nil
 	}
-	// before the first label is removed: a rule the cache has not seen keeps the labels
-	reason, err := pd.clusterKeptNow(ctx, cluster)
-	if err != nil {
-		log.Error(err, "unable to get cluster")
-		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
-		return err
-	}
-	if reason != "" {
-		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
-		log.Info(fmt.Sprintf("%s. Cluster will be ignored for deletion", reason))
-		return nil
-	}
 	log.Info("Cluster is being deleted")
 	keep, err := pd.clearClusterObjects(ctx, log, client, cluster)
 	if err != nil {
@@ -385,15 +373,6 @@ func deleteLeftoverCluster(ctx context.Context, log logr.Logger, client ctrlclie
 	}
 	if release != nil {
 		log.Info(fmt.Sprintf("%s/%s still exists. The Cluster CR stays", release.GetNamespace(), release.GetName()))
-		return nil
-	}
-	// before the first label is removed: a rule the cache has not seen keeps the labels
-	if reason, err := pd.clusterKeptNow(ctx, cluster); err != nil {
-		log.Error(err, "unable to get cluster")
-		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
-		return err
-	} else if reason != "" {
-		log.Info(fmt.Sprintf("%s. The Cluster CR the uninstall left stays", reason))
 		return nil
 	}
 	// only once every leftover was retried and the release is still gone
@@ -601,6 +580,28 @@ func releaseKeepReason(obj ctrlclient.Object) string {
 	return ""
 }
 
+// releaseChanged reports whether the release, as the API server has it now, must not be
+// deleted after all: a keep rule, a label the cleaner may not remove, or someone else
+// deleting it. It logs and counts why, unless the cleaner counted the cluster already.
+func releaseChanged(log logr.Logger, pd *preventDeletionClearer, cluster *capi.Cluster, kind string, obj ctrlclient.Object, counted bool) bool {
+	var why string
+	switch {
+	case releaseKeepReason(obj) != "":
+		why = fmt.Sprintf("%s %s/%s: %s", kind, obj.GetNamespace(), obj.GetName(), releaseKeepReason(obj))
+	case pd.keepReason(nil, kind, obj) != "":
+		why = pd.keepReason(nil, kind, obj)
+	case !obj.GetDeletionTimestamp().IsZero():
+		why = fmt.Sprintf("%s %s/%s is being deleted by someone else", kind, obj.GetNamespace(), obj.GetName())
+	default:
+		return false
+	}
+	if !counted {
+		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+	}
+	log.Info(fmt.Sprintf("%s. Cluster will be ignored for deletion", why))
+	return true
+}
+
 // deleteRelease deletes the cluster's release CR, unless it must be kept. The same
 // rules apply regardless of kind.
 //
@@ -669,17 +670,6 @@ func deleteRelease(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd
 		log.Info(fmt.Sprintf("%s %s/%s is already being deleted", kind, obj.GetNamespace(), obj.GetName()))
 	}
 
-	// before the first label is removed: a rule the cache has not seen keeps the labels
-	if reason, err := pd.clusterKeptNow(ctx, cluster); err != nil {
-		log.Error(err, "unable to get cluster")
-		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
-		return releaseErrored, obj, err
-	} else if reason != "" {
-		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
-		log.Info(fmt.Sprintf("%s. Cluster will be ignored for deletion", reason))
-		return releaseIgnored, obj, nil
-	}
-
 	// Deleting the release uninstalls the chart, which deletes the Cluster CR it renders,
 	// and CAPI then deletes the infrastructure and control plane objects: all must lose
 	// the prevent-deletion label first, or Kyverno refuses the deletes.
@@ -703,6 +693,23 @@ func deleteRelease(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd
 
 	log.Info(fmt.Sprintf("Cluster has exceeded the default time to live (%s) and will be deleted", defaultTTL))
 
+	// a keep rule added since the reads above, on the release or on the cluster: read the
+	// release again before its label is removed or it is annotated, and check it again on
+	// the answer of those patches, so a release that is stopped is left as it was
+	latest, err := pd.fresh(ctx, obj)
+	if err != nil {
+		log.Error(err, fmt.Sprintf("unable to get %s for cluster", kind))
+		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		return releaseErrored, obj, err
+	}
+	if latest == nil {
+		return releaseGone, obj, nil
+	}
+	obj = latest
+	if releaseChanged(log, pd, cluster, kind, obj, counted) {
+		return releaseIgnored, obj, nil
+	}
+
 	if err := pd.clear(ctx, log, c, kind, obj); err != nil {
 		log.Error(err, fmt.Sprintf("unable to remove the prevent-deletion label from %s", kind))
 		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
@@ -715,33 +722,10 @@ func deleteRelease(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd
 		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
 		return releaseErrored, obj, err
 	}
-
-	// a keep rule added since the reads above, on the release or on the cluster: read both
-	// again, and delete the release only while it does not change
-	latest, err := pd.fresh(ctx, obj)
-	if err != nil {
-		log.Error(err, fmt.Sprintf("unable to get %s for cluster", kind))
-		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
-		return releaseErrored, obj, err
-	}
-	if latest == nil {
-		return releaseGone, obj, nil
-	}
-	obj = latest
-	if reason := releaseKeepReason(obj); reason != "" {
-		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
-		log.Info(fmt.Sprintf("%s %s/%s: %s. Cluster will be ignored for deletion", kind, obj.GetNamespace(), obj.GetName(), reason))
-		return releaseIgnored, obj, nil
-	}
-	if reason := pd.keepReason(nil, kind, obj); reason != "" {
-		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
-		log.Info(fmt.Sprintf("%s. Cluster will be ignored for deletion", reason))
-		return releaseIgnored, obj, nil
-	}
-	// the release was not deleting at the first read: someone else is deleting it now
-	if !obj.GetDeletionTimestamp().IsZero() {
-		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
-		log.Info(fmt.Sprintf("%s %s/%s is being deleted by someone else. Cluster will be ignored for deletion", kind, obj.GetNamespace(), obj.GetName()))
+	// obj is the API server's answer to the last patch: its resource version is what the
+	// delete below holds the release to
+	if releaseChanged(log, pd, cluster, kind, obj, counted) {
+		pd.unannotateRelease(ctx, log, c, obj)
 		return releaseIgnored, obj, nil
 	}
 	server, reason, err := pd.clusterBeforeDelete(ctx, cluster)
@@ -750,9 +734,16 @@ func deleteRelease(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd
 		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
 		return releaseErrored, obj, err
 	}
-	if server != nil && reason != "" {
-		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+	if server == nil {
+		pd.unannotateRelease(ctx, log, c, obj)
+		return releaseIgnored, obj, nil
+	}
+	if reason != "" {
+		if !counted {
+			IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		}
 		log.Info(fmt.Sprintf("%s. Cluster will be ignored for deletion", reason))
+		pd.unannotateRelease(ctx, log, c, obj)
 		return releaseIgnored, obj, nil
 	}
 

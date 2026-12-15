@@ -237,6 +237,32 @@ func (p *preventDeletionClearer) serverCluster(ctx context.Context, cluster *cap
 	return server, nil
 }
 
+// deleteUnchanged deletes obj only while it still has the resource version it has now. A
+// change since the read, such as a keep-until label, an ignore annotation, a Flux label
+// or a suspend, makes the API server answer with a conflict instead of deleting it.
+func deleteUnchanged(ctx context.Context, c ctrlclient.Client, obj ctrlclient.Object) error {
+	rv := obj.GetResourceVersion()
+	return c.Delete(ctx, obj,
+		ctrlclient.PropagationPolicy(metav1.DeletePropagationBackground),
+		ctrlclient.Preconditions{ResourceVersion: &rv})
+}
+
+// clusterBeforeDelete reads the cluster from the API server right before the cleaner
+// deletes it, after the keep rules were read at the start of the pass and the labels
+// removed since. It returns nil when the cluster is gone, and why it must be kept now
+// when a rule was added in between. The caller deletes the returned copy with
+// deleteUnchanged, so a change after this read stops the delete too.
+func (p *preventDeletionClearer) clusterBeforeDelete(ctx context.Context, cluster *capi.Cluster) (*capi.Cluster, string, error) {
+	server, err := p.serverCluster(ctx, cluster)
+	if err != nil || server == nil {
+		return nil, "", err
+	}
+	if reason := clusterKeepReason(server); reason != "" {
+		return server, reason, nil
+	}
+	return server, p.keepReason(server, "", nil), nil
+}
+
 // annotateRelease sets releaseDeletedByCleanerAnnotation on the release to the time of
 // this attempt. While the cleaner may not remove the label it has no permission to
 // patch a HelmRelease, and skips it: the Cluster's mark is all it has then.

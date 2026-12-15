@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Delete clusters that carry the `giantswarm.io/prevent-deletion` label, which `kubectl gs template cluster` sets by default since v7.0.0, when `clusterCleaner.clearPreventDeletion` is on. The cleaner removes the label from the Cluster, its infrastructure and control plane objects, its HelmRelease or App, OCIRepository and ConfigMaps right before deleting them, as the Kyverno deletion-prevention policy refuses the deletes otherwise.
 - Delete the ResourceSet and ResourceSetInputProviders that render a migrated cluster's OCIRepository when `clusterCleaner.clearPreventDeletion` is on, so the OCIRepository is not rendered again after the cleaner deletes it. The ResourceSet is deleted only if its inventory lists the OCIRepository and nothing else. The chart grants the permissions this needs only when the switch is on.
+- Read a cluster and its release again right before the cleaner deletes them, and delete only while they did not change, so a keep-until label, ignore annotation, Flux label or suspend added during a pass is not missed when `clusterCleaner.clearPreventDeletion` is on.
 
 ## [0.13.0] - 2026-12-08
 

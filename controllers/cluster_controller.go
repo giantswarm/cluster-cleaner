@@ -214,7 +214,30 @@ func deleteVintageCluster(ctx context.Context, log logr.Logger, client ctrlclien
 		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
 		return nil
 	}
-	if err := client.Delete(ctx, cluster, ctrlclient.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
+	// a keep rule added since the start of the pass: read it again, and delete only
+	// while nothing changes
+	server, reason, err := pd.clusterBeforeDelete(ctx, cluster)
+	if err != nil {
+		log.Error(err, "unable to get cluster")
+		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		return err
+	}
+	if server == nil {
+		return nil
+	}
+	if reason != "" {
+		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		log.Info(fmt.Sprintf("%s. Cluster will be ignored for deletion", reason))
+		return nil
+	}
+	if err := deleteUnchanged(ctx, client, server); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if apierrors.IsConflict(err) {
+			log.Info("Cluster changed since it was read. It will be checked again")
+			return err
+		}
 		log.Error(err, "unable to delete cluster")
 		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
 		return err
@@ -355,8 +378,27 @@ func deleteLeftoverCluster(ctx context.Context, log logr.Logger, client ctrlclie
 		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
 		return err
 	}
+	// a keep rule added since the start of the pass: read it again, and delete only
+	// while nothing changes
+	server, reason, err := pd.clusterBeforeDelete(ctx, cluster)
+	if err != nil {
+		log.Error(err, "unable to get cluster")
+		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		return err
+	}
+	if server == nil {
+		return nil
+	}
+	if reason != "" {
+		log.Info(fmt.Sprintf("%s. The Cluster CR the uninstall left stays", reason))
+		return nil
+	}
 	log.Info("The release is gone but the Cluster CR is not. Cluster is being deleted")
-	if err := client.Delete(ctx, cluster, ctrlclient.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil && !apierrors.IsNotFound(err) {
+	if err := deleteUnchanged(ctx, client, server); err != nil && !apierrors.IsNotFound(err) {
+		if apierrors.IsConflict(err) {
+			log.Info("Cluster changed since it was read. It will be checked again")
+			return nil
+		}
 		log.Error(err, "unable to delete cluster")
 		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
 		return err
@@ -633,9 +675,42 @@ func deleteRelease(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd
 		return releaseErrored, obj, err
 	}
 
+	// a keep rule added since the reads above, on the release or on the cluster: read both
+	// again, and delete the release only while it does not change
+	latest, err := pd.fresh(ctx, obj)
+	if err != nil {
+		log.Error(err, fmt.Sprintf("unable to get %s for cluster", kind))
+		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		return releaseErrored, obj, err
+	}
+	if latest == nil {
+		return releaseGone, obj, nil
+	}
+	obj = latest
+	if reason := releaseKeepReason(obj); reason != "" {
+		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		log.Info(fmt.Sprintf("%s %s/%s: %s. Cluster will be ignored for deletion", kind, obj.GetNamespace(), obj.GetName(), reason))
+		return releaseIgnored, obj, nil
+	}
+	server, reason, err := pd.clusterBeforeDelete(ctx, cluster)
+	if err != nil {
+		log.Error(err, "unable to get cluster")
+		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		return releaseErrored, obj, err
+	}
+	if server != nil && reason != "" {
+		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		log.Info(fmt.Sprintf("%s. Cluster will be ignored for deletion", reason))
+		return releaseIgnored, obj, nil
+	}
+
 	if err := deleteReleaseObj(ctx, log, c, cluster, kind, obj); err != nil {
 		if apierrors.IsNotFound(err) {
 			return releaseGone, obj, nil
+		}
+		if apierrors.IsConflict(err) {
+			// changed since it was read: check it again on the next pass
+			return releaseWaiting, obj, nil
 		}
 		return releaseErrored, obj, err
 	}
@@ -784,9 +859,13 @@ func ociRepositoryKey(ref *helmv2.CrossNamespaceSourceReference, ownerNamespace 
 
 func deleteReleaseObj(ctx context.Context, log logr.Logger, c ctrlclient.Client, cluster *capi.Cluster, kind string, obj ctrlclient.Object) error {
 	log.Info(fmt.Sprintf("%s %s/%s is being deleted", kind, obj.GetNamespace(), obj.GetName()))
-	if err := c.Delete(ctx, obj, ctrlclient.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
+	if err := deleteUnchanged(ctx, c, obj); err != nil {
 		if apierrors.IsNotFound(err) {
 			log.Info(fmt.Sprintf("%s %s/%s is already gone", kind, obj.GetNamespace(), obj.GetName()))
+			return err
+		}
+		if apierrors.IsConflict(err) {
+			log.Info(fmt.Sprintf("%s %s/%s changed since it was read. It will be checked again", kind, obj.GetNamespace(), obj.GetName()))
 			return err
 		}
 		log.Error(err, fmt.Sprintf("unable to delete %s for cluster", kind))

@@ -104,7 +104,7 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, cluster *capi.Cluster
 				log.Info(fmt.Sprintf("%s. Cluster-cleaner will not finish deleting it", reason))
 				return ctrl.Result{}, nil
 			}
-			if keep := finishClusterDeletion(ctx, log, r.Client, r.clearer(cluster), cluster); keep {
+			if finishClusterDeletion(ctx, log, r.Client, r.clearer(cluster), cluster) == finishWaiting {
 				return ctrl.Result{RequeueAfter: time.Hour}, nil
 			}
 			return finishRequeue(), nil
@@ -259,6 +259,8 @@ func deleteClusterApp(ctx context.Context, log logr.Logger, client ctrlclient.Cl
 	switch result {
 	case releaseIgnored:
 		return false, nil
+	case releaseWaiting:
+		return true, nil
 	case releaseGone:
 		if !markedByCleaner(cluster) {
 			IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
@@ -301,19 +303,23 @@ func recoverMark(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd *
 	if !ok {
 		return false, nil
 	}
-	// a cluster that is to be kept now gets no mark, so nothing finishes deleting it
-	if reason := clusterKeepReason(cluster); reason != "" {
-		log.Info(fmt.Sprintf("%s. The cleaner deleted the release, but will not mark the cluster", reason))
-		return false, nil
-	}
-	// the cache may not have seen the mark yet: keep the time the API server has
+	// decide on the API server's copy: the cache may not have seen a mark or a keep rule
 	got, err := pd.fresh(ctx, cluster)
 	if err != nil || got == nil {
 		return false, err
 	}
-	if v, ok := got.GetAnnotations()[deletedByCleanerAnnotation]; ok {
-		setAnnotation(cluster, deletedByCleanerAnnotation, v)
+	server, ok := got.(*capi.Cluster)
+	if !ok {
+		return false, errors.Errorf("unable to read cluster %s/%s", cluster.Namespace, cluster.Name)
+	}
+	server.DeepCopyInto(cluster)
+	if markedByCleaner(cluster) {
 		return true, nil
+	}
+	// a cluster that is to be kept now gets no mark, so nothing finishes deleting it
+	if reason := clusterKeepReason(cluster); reason != "" {
+		log.Info(fmt.Sprintf("%s. The cleaner deleted the release, but will not mark the cluster", reason))
+		return false, nil
 	}
 	log.Info("The cleaner deleted the release but did not mark the cluster. Marking it now")
 	if err := markDeletedByCleaner(ctx, c, cluster, release, at); err != nil {
@@ -337,7 +343,9 @@ func deleteLeftoverCluster(ctx context.Context, log logr.Logger, client ctrlclie
 		log.Info(fmt.Sprintf("%s/%s still exists. The Cluster CR stays", release.GetNamespace(), release.GetName()))
 		return nil
 	}
-	if keep := finishClusterDeletion(ctx, log, client, pd, cluster); keep {
+	// only once every leftover was retried, never after a failed read or with a release
+	// that came back
+	if finishClusterDeletion(ctx, log, client, pd, cluster) != finishDone {
 		return nil
 	}
 	if reason := pd.keepReason(cluster, "", nil); reason != "" {
@@ -364,9 +372,9 @@ func deleteLeftoverCluster(ctx context.Context, log logr.Logger, client ctrlclie
 // one the HelmRelease references, or once it is gone, the one recorded on the Cluster),
 // and the cluster's ConfigMaps. It touches nothing while the release exists and is not
 // being deleted, or is suspended, GitOps-managed or rendered by a ResourceSet, and
-// nothing when an infrastructure or control plane object is GitOps-managed; it then
-// returns true. Failures are logged and retried on the next reconcile.
-func finishClusterDeletion(ctx context.Context, log logr.Logger, client ctrlclient.Client, pd *preventDeletionClearer, cluster *capi.Cluster) bool {
+// nothing when an infrastructure or control plane object is GitOps-managed. Failures
+// are logged and retried on the next reconcile.
+func finishClusterDeletion(ctx context.Context, log logr.Logger, client ctrlclient.Client, pd *preventDeletionClearer, cluster *capi.Cluster) finishResult {
 	hasRelease := hasChartAnnotations(cluster) || hasHelmReleaseLabels(cluster)
 	var release ctrlclient.Object
 	if hasRelease {
@@ -376,17 +384,17 @@ func finishClusterDeletion(ctx context.Context, log logr.Logger, client ctrlclie
 		if err != nil {
 			log.Error(err, "Unable to get release for cluster")
 			ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
-			return false
+			return finishStopped
 		}
 		// never touch the objects of a release that is not being deleted, or must be kept
 		if release != nil && release.GetDeletionTimestamp().IsZero() {
 			log.Info(fmt.Sprintf("%s/%s is not being deleted. The cluster's objects will be kept", release.GetNamespace(), release.GetName()))
-			return false
+			return finishStopped
 		}
 		if release != nil {
 			if reason := releaseKeepReason(release); reason != "" {
 				log.Info(fmt.Sprintf("%s/%s: %s. The cluster's objects will be kept", release.GetNamespace(), release.GetName(), reason))
-				return false
+				return finishStopped
 			}
 		}
 	}
@@ -396,7 +404,7 @@ func finishClusterDeletion(ctx context.Context, log logr.Logger, client ctrlclie
 		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
 	}
 	if keep {
-		return true
+		return finishWaiting
 	}
 	if hasRelease {
 		if release != nil {
@@ -408,7 +416,7 @@ func finishClusterDeletion(ctx context.Context, log logr.Logger, client ctrlclie
 		}
 	}
 	_ = deleteClusterConfigMaps(ctx, log, client, pd, cluster)
-	return false
+	return finishDone
 }
 
 // deleteClusterConfigMaps deletes the cluster's ConfigMaps, leaving GitOps-managed ones
@@ -484,6 +492,16 @@ const (
 	releaseDeleting                      // CR was already being deleted by an earlier reconcile
 	releaseDeleted                       // CR was deleted by this reconcile
 	releaseGone                          // CR does not exist on the server
+	releaseWaiting                       // the cleaner's own deletion, waiting on a GitOps-managed object
+)
+
+// finishResult says how far finishClusterDeletion got.
+type finishResult int
+
+const (
+	finishDone    finishResult = iota // retried every leftover
+	finishStopped                     // touched nothing: the release is live or must be kept, or reading it failed
+	finishWaiting                     // touched nothing: an infrastructure or control plane object is GitOps-managed
 )
 
 // releaseKeepReason says why the release must be left alone, or "" when it may be deleted.
@@ -576,6 +594,10 @@ func deleteRelease(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd
 		return releaseErrored, obj, err
 	}
 	if keep {
+		// the cleaner's own deletion is counted already: wait for the object to change
+		if !obj.GetDeletionTimestamp().IsZero() {
+			return releaseWaiting, obj, nil
+		}
 		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
 		return releaseIgnored, obj, nil
 	}

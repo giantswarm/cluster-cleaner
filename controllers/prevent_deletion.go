@@ -68,8 +68,8 @@ const (
 	// never removes the prevent-deletion label there
 	managementClusterNamespace = "org-giantswarm"
 
-	// ownDeletionWindow is how soon after the cleaner annotated a release it must have
-	// started deleting for the deletion to count as the cleaner's
+	// ownDeletionWindow is how far apart the cleaner's annotation on a release and the
+	// start of its deletion may be, either way, for the deletion to count as the cleaner's
 	ownDeletionWindow = 10 * time.Minute
 
 	// finishDeadline is how long after marking a cluster the cleaner keeps finishing its
@@ -242,7 +242,8 @@ func (p *preventDeletionClearer) annotateRelease(ctx context.Context, c ctrlclie
 		return nil
 	}
 	patch := fmt.Appendf(nil, `{"metadata":{"annotations":{%q:%q}}}`, releaseDeletedByCleanerAnnotation, time.Now().UTC().Format(time.RFC3339))
-	if err := c.Patch(ctx, obj, ctrlclient.RawPatch(types.MergePatchType, patch)); err != nil {
+	// a release gone in the meantime is no error: deleting it reports it gone
+	if err := c.Patch(ctx, obj, ctrlclient.RawPatch(types.MergePatchType, patch)); err != nil && !apierrors.IsNotFound(err) {
 		return errors.Wrapf(err, "unable to annotate %s %s/%s", kind, obj.GetNamespace(), obj.GetName())
 	}
 	return nil
@@ -261,9 +262,11 @@ func ownDeletion(obj ctrlclient.Object) (time.Time, bool) {
 	if err != nil {
 		return time.Time{}, false
 	}
-	// The cleaner only annotates a release that is not deleting, so the deletion can
-	// only look earlier than the annotation when the pod's clock is ahead of the API
-	// server's: allow the same window both ways.
+	// The cleaner only annotates a release its uncached read shows as not deleting. The
+	// deletion looks earlier than the annotation when the pod's clock is ahead of the API
+	// server's, or when someone else deleted the release between that read and the
+	// annotation, and then the cleaner's own delete succeeds too: allow the same window
+	// both ways.
 	since := deleting.Sub(at)
 	return at, since >= -ownDeletionWindow && since <= ownDeletionWindow
 }
@@ -292,7 +295,9 @@ func markDeletedByCleaner(ctx context.Context, c ctrlclient.Client, cluster *cap
 	if err := c.Patch(ctx, cluster, ctrlclient.RawPatch(types.MergePatchType, patch)); err != nil {
 		return errors.Wrap(err, "unable to annotate cluster")
 	}
-	setAnnotation(cluster, deletedByCleanerAnnotation, annotations[deletedByCleanerAnnotation])
+	for k, v := range annotations {
+		setAnnotation(cluster, k, v)
+	}
 	return nil
 }
 

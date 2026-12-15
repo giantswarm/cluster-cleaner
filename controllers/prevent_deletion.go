@@ -224,19 +224,6 @@ func (p *preventDeletionClearer) fresh(ctx context.Context, obj ctrlclient.Objec
 	return got, nil
 }
 
-// serverCluster reads the cluster from the API server. It returns nil when it is gone.
-func (p *preventDeletionClearer) serverCluster(ctx context.Context, cluster *capi.Cluster) (*capi.Cluster, error) {
-	got, err := p.fresh(ctx, cluster)
-	if err != nil || got == nil {
-		return nil, err
-	}
-	server, ok := got.(*capi.Cluster)
-	if !ok {
-		return nil, errors.Errorf("unable to read cluster %s/%s", cluster.Namespace, cluster.Name)
-	}
-	return server, nil
-}
-
 // annotateRelease sets releaseDeletedByCleanerAnnotation on the release to the time of
 // this attempt. While the cleaner may not remove the label it has no permission to
 // patch a HelmRelease, and skips it: the Cluster's mark is all it has then.

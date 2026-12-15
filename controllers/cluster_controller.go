@@ -91,6 +91,8 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			if apierrors.IsNotFound(err) {
 				return ctrl.Result{}, nil
 			}
+			log.Error(err, "unable to get cluster from the API server")
+			ErrorsTotal.WithLabelValues(req.Name, req.Namespace).Inc()
 			return ctrl.Result{}, errors.Wrap(err, "unable to get cluster")
 		}
 		cluster = server
@@ -326,15 +328,6 @@ func recoverMark(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd *
 	if !ok {
 		return false, nil
 	}
-	// decide on the API server's copy: the cache may not have seen a mark or a keep rule
-	server, err := pd.serverCluster(ctx, cluster)
-	if err != nil || server == nil {
-		return false, err
-	}
-	server.DeepCopyInto(cluster)
-	if markedByCleaner(cluster) {
-		return true, nil
-	}
 	// a cluster that is to be kept now gets no mark, so nothing finishes deleting it
 	if reason := clusterKeepReason(cluster); reason != "" {
 		log.Info(fmt.Sprintf("%s. The cleaner deleted the release, but will not mark the cluster", reason))
@@ -511,7 +504,7 @@ func lookupRelease(ctx context.Context, c ctrlclient.Reader, cluster *capi.Clust
 type releaseResult int
 
 const (
-	releaseIgnored  releaseResult = iota // CR must be kept, someone else is deleting it, or the Cluster is gone
+	releaseIgnored  releaseResult = iota // CR must be kept, or someone else is deleting it
 	releaseErrored                       // already logged and counted; caller should stop
 	releaseDeleting                      // CR was already being deleted by an earlier reconcile
 	releaseDeleted                       // CR was deleted by this reconcile
@@ -551,7 +544,8 @@ func releaseKeepReason(obj ctrlclient.Object) string {
 // deleteRelease deletes the cluster's release CR, unless it must be kept. The same
 // rules apply regardless of kind.
 //
-// It decides on the release and the cluster as the API server has them, not the cache,
+// It decides on the release as the API server has it, and on the cluster as the caller
+// read it from the API server, not the cache,
 // so it neither deletes nor counts a release twice, and it returns the release as read.
 func deleteRelease(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd *preventDeletionClearer, cluster *capi.Cluster, kind string, cached ctrlclient.Object) (releaseResult, ctrlclient.Object, error) {
 	obj, err := pd.fresh(ctx, cached)
@@ -586,26 +580,7 @@ func deleteRelease(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd
 	// a release being deleted: by an earlier reconcile, whose leftovers the caller
 	// retries, or by someone else, whose cluster the cleaner leaves alone
 	if !obj.GetDeletionTimestamp().IsZero() {
-		server, err := pd.serverCluster(ctx, cluster)
-		if err != nil {
-			log.Error(err, "unable to get cluster")
-			ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
-			return releaseErrored, obj, err
-		}
-		// the cache may not have seen that the Cluster is gone
-		if server == nil {
-			log.Info("Cluster is gone. Nothing left to do")
-			return releaseIgnored, obj, nil
-		}
-		// decide on the API server's copy: the cache may not have seen a mark or keep rule
-		server.DeepCopyInto(cluster)
 		marked := markedByCleaner(cluster)
-		if marked {
-			if reason := finishKeepReason(cluster); reason != "" {
-				log.Info(fmt.Sprintf("%s. Cluster-cleaner will not finish deleting it", reason))
-				return releaseIgnored, obj, nil
-			}
-		}
 		// the cleaner annotated the release right before deleting it: marking the Cluster
 		// failed, or the pod restarted, after the delete
 		if at, ok := ownDeletion(obj); !marked && ok {
@@ -699,7 +674,7 @@ func chartRefKey(obj ctrlclient.Object) (ctrlclient.ObjectKey, bool) {
 // chartRefOCIRepository returns the OCIRepository at key when it may be deleted with
 // the release: not one outside the cluster's namespace, not a GitOps-managed one, nor
 // one a HelmRelease other than release still references. Otherwise it returns nil.
-func chartRefOCIRepository(ctx context.Context, log logr.Logger, c ctrlclient.Client, cluster *capi.Cluster, release, key ctrlclient.ObjectKey) *sourcev1.OCIRepository {
+func chartRefOCIRepository(ctx context.Context, log logr.Logger, c ctrlclient.Reader, cluster *capi.Cluster, release, key ctrlclient.ObjectKey) *sourcev1.OCIRepository {
 	// an OCIRepository outside the cluster's namespace is shared infrastructure
 	if key.Namespace != cluster.Namespace {
 		log.Info(fmt.Sprintf("OCIRepository %s/%s is not in the cluster's namespace. It will be kept", key.Namespace, key.Name))
@@ -739,7 +714,8 @@ func chartRefOCIRepository(ctx context.Context, log logr.Logger, c ctrlclient.Cl
 // Any failure here is logged and counted but never fails the caller: the cluster's
 // release has already been torn down by this point.
 func deleteChartRefOCIRepository(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd *preventDeletionClearer, cluster *capi.Cluster, release, key ctrlclient.ObjectKey) {
-	oci := chartRefOCIRepository(ctx, log, c, cluster, release, key)
+	// from the API server: the cache may not have seen a Flux label or another reference
+	oci := chartRefOCIRepository(ctx, log, pd.reader, cluster, release, key)
 	if oci == nil {
 		return
 	}
@@ -787,7 +763,7 @@ func deleteChartRefOCIRepository(ctx context.Context, log logr.Logger, c ctrlcli
 // ociRepositoryStillReferenced lists all HelmReleases cluster-wide and checks whether
 // any HelmRelease other than the one being deleted still points its chartRef at the
 // given OCIRepository, so we don't delete a chart shared by another cluster's release.
-func ociRepositoryStillReferenced(ctx context.Context, c ctrlclient.Client, deleting, ociKey ctrlclient.ObjectKey) (bool, error) {
+func ociRepositoryStillReferenced(ctx context.Context, c ctrlclient.Reader, deleting, ociKey ctrlclient.ObjectKey) (bool, error) {
 	var list helmv2.HelmReleaseList
 	if err := c.List(ctx, &list); err != nil {
 		return false, err

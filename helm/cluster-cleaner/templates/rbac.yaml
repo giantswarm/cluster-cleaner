@@ -56,6 +56,54 @@ rules:
   - list
   - watch
   - delete
+{{- if .Values.clusterCleaner.clearPreventDeletion }}
+# only needed to remove the giantswarm.io/prevent-deletion label (--clear-prevent-deletion)
+- apiGroups:
+  - "helm.toolkit.fluxcd.io"
+  resources:
+  - helmreleases
+  verbs:
+  - patch
+- apiGroups:
+  - "source.toolkit.fluxcd.io"
+  resources:
+  - ocirepositories
+  verbs:
+  - patch
+# the objects a Cluster's infrastructureRef and controlPlaneRef point to: the cleaner
+# only removes the giantswarm.io/prevent-deletion label from them, CAPI deletes them
+- apiGroups:
+  - "infrastructure.cluster.x-k8s.io"
+  resources:
+  - awsclusters
+  - awsmanagedclusters
+  - azureasomanagedclusters
+  - azureasomanagedcontrolplanes
+  - azureclusters
+  - vcdclusters
+  - vsphereclusters
+  verbs:
+  - get
+  - patch
+- apiGroups:
+  - "controlplane.cluster.x-k8s.io"
+  resources:
+  - awsmanagedcontrolplanes
+  - kubeadmcontrolplanes
+  verbs:
+  - get
+  - patch
+- apiGroups:
+  - "fluxcd.controlplane.io"
+  resources:
+  - resourcesets
+  - resourcesetinputproviders
+  verbs:
+  - get
+  - list
+  - patch
+  - delete
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

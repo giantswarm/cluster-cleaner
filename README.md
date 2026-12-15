@@ -22,16 +22,20 @@ labels:
 	keep-until: "2022-02-01"
 ```
 
+Clusters managed through GitOps (Flux `kustomize.toolkit.fluxcd.io/name` label) are never deleted, and neither are clusters older than 7 days without `keep-until`.
+
+The `giantswarm.io/prevent-deletion` label does not keep a test cluster on installations that turn on `clusterCleaner.clearPreventDeletion`: see [docs/prevent-deletion.md](docs/prevent-deletion.md).
+
 ## observability
 
 The operator exposes a couple of prometheus metrics.
 
 - `deletion_ignored_total`: the number of all ignored cluster deletion.
-- `deletion_pending_total`: the number of all pending cluster deletion.
+- `deletion_pending_total`: the number of times a deleting cluster the cleaner did not start deleting was reconciled.
 - `deletion_errors_total`: the number of all failed cluster deletion.
-- `deletion_succeeded_total`: the number of all clusters that were deleted successfully.
+- `deletion_succeeded_total`: the number of clusters whose deletion the cleaner started successfully, counted once per cluster.
+- `prevent_deletion_cleared_total`: the number of `giantswarm.io/prevent-deletion` labels removed before a deletion.
 
 ## flow diagram ([edit link](https://drive.google.com/file/d/1UBiuc4DHwg5JS_K9Y0uDwL4sVX5wCcb2/view?usp=sharing))
 
 ![](https://user-images.githubusercontent.com/5674762/238959954-7e242d3c-bc20-40ec-b564-3daa27a932e2.png)
-

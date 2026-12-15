@@ -1,0 +1,66 @@
+# The `giantswarm.io/prevent-deletion` label
+
+`kubectl gs template cluster` sets `giantswarm.io/prevent-deletion: "true"` by default since v7.0.0, on the cluster's HelmRelease, OCIRepository and user-config ConfigMap, and, through the chart value `global.metadata.preventDeletion`, on the Cluster, the provider's infrastructure object (for example `AWSCluster`) and, for AKS, the `AzureASOManagedControlPlane`. The Kyverno policy `block-resource-deletion-if-has-prevent-deletion-label` refuses to delete anything that carries it, including the deletes Helm and Cluster API send while tearing a cluster down.
+
+## `clusterCleaner.clearPreventDeletion`
+
+Off by default. Turn it on only for installations whose test clusters get the label by default, such as the stable-testing management clusters.
+
+When it is on, the label does **not** keep a test cluster. Once the cleaner has decided to delete a cluster, it removes the label right before deleting from:
+
+- the Cluster, and the objects its `spec.infrastructureRef` and `spec.controlPlaneRef` point to,
+- the App or HelmRelease,
+- the HelmRelease's OCIRepository, and the ResourceSet and ResourceSetInputProviders that render it, which it also deletes,
+- the cluster's ConfigMaps (label `giantswarm.io/cluster`).
+
+An infrastructure or control plane object of a kind the cleaner may not read keeps its label: the cleaner logs it and deletes the cluster as before. Its ClusterRole covers the kinds the Giant Swarm cluster charts label.
+
+To keep a cluster, use the `keep-until` label or the `alpha.giantswarm.io/ignore-cluster-deletion` annotation.
+
+The chart grants the permissions to remove the label, and to read and delete ResourceSets, only when the switch is on.
+
+When it is off, or for a cluster in the `org-giantswarm` namespace, the cleaner never removes the label. It then skips a cluster whose Cluster or release carries the label, because deleting the release would start an uninstall that Kyverno stops half way, and it leaves a labelled OCIRepository and labelled ConfigMaps out of the delete. With the switch off it neither reads nor deletes ResourceSets, and does not read infrastructure or control plane objects, as before the switch existed.
+
+## What is never touched
+
+The cleaner removes no label, and deletes nothing, for:
+
+- clusters in the `org-giantswarm` namespace that carry the label: the management cluster's own Cluster lives there,
+- clusters with `keep-until` (through the given day) or the ignore annotation,
+- clusters older than 7 days without `keep-until`,
+- clusters with a GitOps-managed (Flux label `kustomize.toolkit.fluxcd.io/name`) Cluster, App or HelmRelease, or, with the switch on, infrastructure or control plane object,
+- clusters whose release someone else is deleting,
+- suspended HelmReleases: deleting one skips the Helm uninstall and would leave the cluster running,
+- HelmReleases a ResourceSet renders: flux-operator would render them again, and the cluster with them,
+- anything in dry run.
+
+When deleting a cluster, it also keeps:
+
+- GitOps-managed ConfigMaps, OCIRepositories, ResourceSets and ResourceSetInputProviders,
+- an OCIRepository outside the cluster's namespace, or one another HelmRelease references,
+- a ResourceSet whose inventory lists anything besides the OCIRepository, or does not list it (for example before its first successful reconcile), or that another ResourceSet renders, and with it the OCIRepository,
+- a ResourceSetInputProvider another ResourceSet may read (by name, selector or `dependsOn`).
+
+## Finishing a deletion
+
+Right after deleting a cluster's release, the cleaner sets the `cluster-cleaner.giantswarm.io/deleted-at` annotation on the Cluster, and records the release's OCIRepository in `cluster-cleaner.giantswarm.io/oci-repository`. The annotation always means the cleaner deleted the release. The cleaner decides whether a release is already deleting, and whether the Cluster is marked, from the API server, not its cache, so it never deletes or counts a release twice.
+
+Until the Cluster is gone, every minute once the Cluster is deleting (every 5 minutes before that), the cleaner then:
+
+- removes the label again from the Cluster's infrastructure and control plane objects,
+- retries deleting the OCIRepository with its ResourceSet and providers, while the release is deleting or after it is gone, never while it is live,
+- retries deleting the ConfigMaps,
+- deletes the Cluster itself if the uninstall finished but left it, for example because something put its label back.
+
+It deletes a ResourceSet's providers before the ResourceSet, so a failure leaves something to retry from. It stops as soon as the cluster gets `keep-until`, the ignore annotation or the Flux label, and 7 days after the mark.
+
+Leftovers are only retried while the Cluster exists, as the cleaner adds no finalizer to it: an OCIRepository whose delete still fails when the Cluster is gone stays, with its label. If marking the Cluster fails after the release is deleted, the cleaner logs it, and retries leftovers only while the release exists.
+
+If a step fails after the labels are removed, the cluster can be left without its labels and not deleted; the next reconcile continues, unless someone keeps the cluster in between. Add the label back to protect it outside the cleaner.
+
+## Audit
+
+- Each removal is a `PreventDeletionLabelRemoved` event on the Cluster, a log line, and a count in the `prevent_deletion_cleared_total` metric. A label already gone on the server is not counted. Kubernetes may merge many similar events into one; the logs and metric keep each.
+- `deletion_succeeded_total` counts a cluster once, when its release is deleted. `deletion_pending_total` counts only deleting clusters the cleaner did not start deleting, and in dry run every deleting cluster.
+- The `ClusterMarkedForDeletion` warning an hour before the deletion says that the label does not keep the cluster.
+- In dry run, the cleaner logs each label a real run would remove (`DryRun: would remove label …`), each ResourceSet and ResourceSetInputProvider it would delete (`DryRun: would delete …`), and each cluster it would skip for a label it may not remove or a release someone else is deleting (`DryRun: would skip the cluster …`). Clusters kept for other reasons are logged as in a real run.

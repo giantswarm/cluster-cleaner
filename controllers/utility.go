@@ -47,6 +47,14 @@ func requeue() reconcile.Result {
 	}
 }
 
+// finishRequeue is how soon a deletion the cleaner started is checked again: soon, as
+// its leftovers can only be retried while the Cluster CR exists.
+func finishRequeue() reconcile.Result {
+	return ctrl.Result{
+		RequeueAfter: time.Minute,
+	}
+}
+
 func getClusterCreationTimeStamp(cluster *capi.Cluster) time.Time {
 	return cluster.CreationTimestamp.UTC()
 }

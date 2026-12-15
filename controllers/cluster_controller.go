@@ -83,8 +83,28 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 		return ctrl.Result{}, err
 	}
+	// a pass that may act decides on the API server's copy: the cache may not have seen
+	// a keep rule, a mark or a deletion yet
+	if !r.DryRun {
+		server := &capi.Cluster{}
+		if err := r.reader().Get(ctx, req.NamespacedName, server); err != nil {
+			if apierrors.IsNotFound(err) {
+				return ctrl.Result{}, nil
+			}
+			return ctrl.Result{}, errors.Wrap(err, "unable to get cluster")
+		}
+		cluster = server
+	}
 
 	return r.reconcile(ctx, cluster, log)
+}
+
+// reader reads from the API server, or from the client when no APIReader is set.
+func (r *ClusterReconciler) reader() ctrlclient.Reader {
+	if r.APIReader == nil {
+		return r.Client
+	}
+	return r.APIReader
 }
 
 func (r *ClusterReconciler) reconcile(ctx context.Context, cluster *capi.Cluster, log logr.Logger) (ctrl.Result, error) {
@@ -491,7 +511,7 @@ func lookupRelease(ctx context.Context, c ctrlclient.Reader, cluster *capi.Clust
 type releaseResult int
 
 const (
-	releaseIgnored  releaseResult = iota // CR must be kept, or someone else is deleting it
+	releaseIgnored  releaseResult = iota // CR must be kept, someone else is deleting it, or the Cluster is gone
 	releaseErrored                       // already logged and counted; caller should stop
 	releaseDeleting                      // CR was already being deleted by an earlier reconcile
 	releaseDeleted                       // CR was deleted by this reconcile
@@ -544,15 +564,21 @@ func deleteRelease(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd
 		return releaseGone, cached, nil
 	}
 
+	// the cleaner's own deletion was counted when it deleted the release: never again
+	counted := markedByCleaner(cluster)
 	if reason := releaseKeepReason(obj); reason != "" {
-		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		if !counted {
+			IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		}
 		log.Info(fmt.Sprintf("%s %s/%s: %s. Cluster will be ignored for deletion", kind, obj.GetNamespace(), obj.GetName(), reason))
 		return releaseIgnored, obj, nil
 	}
 	// with the label in place and no permission to remove it, deleting the release would
 	// start an uninstall that Kyverno stops half way
 	if reason := pd.keepReason(cluster, kind, obj); reason != "" {
-		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		if !counted {
+			IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		}
 		log.Info(fmt.Sprintf("%s. Cluster will be ignored for deletion", reason))
 		return releaseIgnored, obj, nil
 	}
@@ -809,11 +835,7 @@ func deleteReleaseObj(ctx context.Context, log logr.Logger, c ctrlclient.Client,
 }
 
 func (r *ClusterReconciler) clearer(cluster *capi.Cluster) *preventDeletionClearer {
-	reader := r.APIReader
-	if reader == nil {
-		reader = r.Client
-	}
-	pd := &preventDeletionClearer{enabled: r.ClearPreventDeletion, recorder: r.recorder, cluster: cluster, reader: reader}
+	pd := &preventDeletionClearer{enabled: r.ClearPreventDeletion, recorder: r.recorder, cluster: cluster, reader: r.reader()}
 	switch {
 	case !r.ClearPreventDeletion:
 		pd.offReason = "--clear-prevent-deletion is off"

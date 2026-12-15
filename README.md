@@ -31,8 +31,8 @@ The `giantswarm.io/prevent-deletion` label does not keep a test cluster on insta
 The operator exposes a couple of prometheus metrics.
 
 - `deletion_ignored_total`: the number of all ignored cluster deletion.
-- `deletion_pending_total`: the number of times a deleting cluster the cleaner did not start deleting was reconciled.
-- `deletion_errors_total`: the number of all failed cluster deletion.
+- `deletion_pending_total`: the number of times a deleting cluster was reconciled that the cleaner is not finishing: one someone else deleted, a vintage cluster, or any deleting cluster in dry run.
+- `deletion_errors_total`: the number of errors while deleting clusters, including each failed retry of what a deletion left behind.
 - `deletion_succeeded_total`: the number of clusters whose deletion the cleaner started successfully, counted once per cluster.
 - `prevent_deletion_cleared_total`: the number of `giantswarm.io/prevent-deletion` labels removed before a deletion.
 

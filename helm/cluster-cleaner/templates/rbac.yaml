@@ -97,10 +97,17 @@ rules:
   - "fluxcd.controlplane.io"
   resources:
   - resourcesets
-  - resourcesetinputproviders
   verbs:
   - get
   - list
+  - patch
+  - delete
+- apiGroups:
+  - "fluxcd.controlplane.io"
+  resources:
+  - resourcesetinputproviders
+  verbs:
+  - get
   - patch
   - delete
 {{- end }}

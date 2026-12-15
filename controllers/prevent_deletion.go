@@ -60,9 +60,17 @@ const (
 	// HelmRelease is gone
 	ociRepositoryAnnotation = "cluster-cleaner.giantswarm.io/oci-repository"
 
+	// releaseDeletedByCleanerAnnotation marks a release the cleaner is about to delete, so
+	// a deleting release carrying it is known to be the cleaner's deletion
+	releaseDeletedByCleanerAnnotation = "cluster-cleaner.giantswarm.io/deleting"
+
 	// managementClusterNamespace holds the management cluster's own Cluster: the cleaner
 	// never removes the prevent-deletion label there
 	managementClusterNamespace = "org-giantswarm"
+
+	// ownDeletionWindow is how soon after the cleaner annotated a release it must have
+	// started deleting for the deletion to count as the cleaner's
+	ownDeletionWindow = 10 * time.Minute
 
 	// finishDeadline is how long after marking a cluster the cleaner keeps finishing its
 	// deletion, like the 7 days after which it leaves clusters alone
@@ -226,6 +234,38 @@ func (p *preventDeletionClearer) markedOnServer(ctx context.Context, cluster *ca
 	return ok, nil
 }
 
+// annotateRelease sets releaseDeletedByCleanerAnnotation on the release to the time of
+// this attempt. While the cleaner may not remove the label it has no permission to
+// patch a HelmRelease, and skips it: the Cluster's mark is all it has then.
+func (p *preventDeletionClearer) annotateRelease(ctx context.Context, c ctrlclient.Client, kind string, obj ctrlclient.Object) error {
+	if !p.on() {
+		return nil
+	}
+	patch := fmt.Appendf(nil, `{"metadata":{"annotations":{%q:%q}}}`, releaseDeletedByCleanerAnnotation, time.Now().UTC().Format(time.RFC3339))
+	if err := c.Patch(ctx, obj, ctrlclient.RawPatch(types.MergePatchType, patch)); err != nil {
+		return errors.Wrapf(err, "unable to annotate %s %s/%s", kind, obj.GetNamespace(), obj.GetName())
+	}
+	return nil
+}
+
+// ownDeletion reports whether the release's deletion is the cleaner's: it is deleting
+// and started within ownDeletionWindow of the cleaner's annotation. A release whose
+// delete failed keeps the annotation, so a much later delete by someone else does not
+// count. It returns the annotation's time.
+func ownDeletion(obj ctrlclient.Object) (time.Time, bool) {
+	deleting := obj.GetDeletionTimestamp()
+	if deleting.IsZero() {
+		return time.Time{}, false
+	}
+	at, err := time.Parse(time.RFC3339, obj.GetAnnotations()[releaseDeletedByCleanerAnnotation])
+	if err != nil {
+		return time.Time{}, false
+	}
+	// both times have second precision
+	since := deleting.Sub(at)
+	return at, since >= -time.Second && since <= ownDeletionWindow
+}
+
 // markedByCleaner reports whether the cleaner deleted, or started deleting, the
 // cluster's release.
 func markedByCleaner(cluster *capi.Cluster) bool {
@@ -235,11 +275,11 @@ func markedByCleaner(cluster *capi.Cluster) bool {
 
 // markDeletedByCleaner sets deletedByCleanerAnnotation on the Cluster, and the release's
 // OCIRepository in ociRepositoryAnnotation, unless the Cluster is marked already.
-func markDeletedByCleaner(ctx context.Context, c ctrlclient.Client, cluster *capi.Cluster, release ctrlclient.Object) error {
+func markDeletedByCleaner(ctx context.Context, c ctrlclient.Client, cluster *capi.Cluster, release ctrlclient.Object, at time.Time) error {
 	if markedByCleaner(cluster) {
 		return nil
 	}
-	annotations := map[string]string{deletedByCleanerAnnotation: time.Now().UTC().Format(time.RFC3339)}
+	annotations := map[string]string{deletedByCleanerAnnotation: at.UTC().Format(time.RFC3339)}
 	if key, ok := chartRefKey(release); ok {
 		annotations[ociRepositoryAnnotation] = key.String()
 	}
@@ -263,7 +303,10 @@ func recordedOCIRepository(cluster *capi.Cluster) (ctrlclient.ObjectKey, bool) {
 // alone, because someone has since asked to keep it or the deadline passed, or "".
 func finishKeepReason(cluster *capi.Cluster) string {
 	marked, err := time.Parse(time.RFC3339, cluster.Annotations[deletedByCleanerAnnotation])
-	if err != nil || time.Since(marked) > finishDeadline {
+	if err != nil {
+		return fmt.Sprintf("Its annotation %s is not a time", deletedByCleanerAnnotation)
+	}
+	if time.Since(marked) > finishDeadline {
 		return fmt.Sprintf("It was marked by cluster-cleaner more than %s ago", finishDeadline)
 	}
 	if _, ok := cluster.Labels[fluxLabel]; ok {

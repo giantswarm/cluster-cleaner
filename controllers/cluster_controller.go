@@ -62,11 +62,14 @@ type ClusterReconciler struct {
 // +kubebuilder:rbac:groups=cluster.x-k8s.io,resources=clusters,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=cluster.x-k8s.io,resources=clusters/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=cluster.x-k8s.io,resources=clusters/finalizers,verbs=update
+// The chart grants patch on HelmReleases and OCIRepositories, and the infrastructure,
+// control plane and flux-operator rules below, only with clusterCleaner.clearPreventDeletion.
 // +kubebuilder:rbac:groups=helm.toolkit.fluxcd.io,resources=helmreleases,verbs=get;list;watch;patch;delete
 // +kubebuilder:rbac:groups=source.toolkit.fluxcd.io,resources=ocirepositories,verbs=get;list;watch;patch;delete
 // +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=awsclusters;awsmanagedclusters;azureasomanagedclusters;azureasomanagedcontrolplanes;azureclusters;vcdclusters;vsphereclusters,verbs=get;patch
 // +kubebuilder:rbac:groups=controlplane.cluster.x-k8s.io,resources=awsmanagedcontrolplanes;kubeadmcontrolplanes,verbs=get;patch
-// +kubebuilder:rbac:groups=fluxcd.controlplane.io,resources=resourcesets;resourcesetinputproviders,verbs=get;list;patch;delete
+// +kubebuilder:rbac:groups=fluxcd.controlplane.io,resources=resourcesets,verbs=get;list;patch;delete
+// +kubebuilder:rbac:groups=fluxcd.controlplane.io,resources=resourcesetinputproviders,verbs=get;patch;delete
 
 func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := r.Log.WithValues("cluster", req.NamespacedName)
@@ -89,12 +92,21 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, cluster *capi.Cluster
 	if !cluster.DeletionTimestamp.IsZero() {
 		// a cluster the cleaner started deleting: finish what the first pass may have left,
 		// without counting it as pending again on every pass
+		if !r.DryRun && !markedByCleaner(cluster) {
+			if _, err := recoverMark(ctx, log, r.Client, r.clearer(cluster), cluster); err != nil {
+				log.Error(err, "unable to check whether cluster-cleaner deleted the cluster's release")
+				ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+				return ctrl.Result{}, err
+			}
+		}
 		if markedByCleaner(cluster) && !r.DryRun {
 			if reason := finishKeepReason(cluster); reason != "" {
 				log.Info(fmt.Sprintf("%s. Cluster-cleaner will not finish deleting it", reason))
 				return ctrl.Result{}, nil
 			}
-			finishClusterDeletion(ctx, log, r.Client, r.clearer(cluster), cluster)
+			if keep := finishClusterDeletion(ctx, log, r.Client, r.clearer(cluster), cluster); keep {
+				return ctrl.Result{RequeueAfter: time.Hour}, nil
+			}
 			return finishRequeue(), nil
 		}
 		PendingTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
@@ -230,6 +242,13 @@ func deleteClusterApp(ctx context.Context, log logr.Logger, client ctrlclient.Cl
 		// returned, so controller-runtime retries with backoff
 		return false, err
 	}
+	// a deletion the cleaner started: stop retrying it 7 days after the mark
+	if markedByCleaner(cluster) {
+		if reason := finishKeepReason(cluster); reason != "" {
+			log.Info(fmt.Sprintf("%s. Cluster-cleaner will not finish deleting it", reason))
+			return false, nil
+		}
+	}
 	result := releaseGone
 	if release != nil {
 		result, release, err = deleteRelease(ctx, log, client, pd, cluster, kind, release)
@@ -266,11 +285,51 @@ func deleteClusterApp(ctx context.Context, log logr.Logger, client ctrlclient.Cl
 	return true, nil
 }
 
+// recoverMark marks a Cluster whose release the cleaner deleted when marking it failed
+// or the pod restarted right after the delete: the release, as the API server has it,
+// is deleting and carries the cleaner's annotation from right before. It reports
+// whether it marked the Cluster, and then sets the mark on cluster too.
+func recoverMark(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd *preventDeletionClearer, cluster *capi.Cluster) (bool, error) {
+	if !pd.on() || (!hasChartAnnotations(cluster) && !hasHelmReleaseLabels(cluster)) {
+		return false, nil
+	}
+	_, release, err := lookupRelease(ctx, pd.reader, cluster)
+	if err != nil || release == nil || releaseKeepReason(release) != "" {
+		return false, err
+	}
+	at, ok := ownDeletion(release)
+	if !ok {
+		return false, nil
+	}
+	log.Info("The cleaner deleted the release but did not mark the cluster. Marking it now")
+	if err := markDeletedByCleaner(ctx, c, cluster, release, at); err != nil {
+		return false, err
+	}
+	if cluster.Annotations == nil {
+		cluster.Annotations = map[string]string{}
+	}
+	cluster.Annotations[deletedByCleanerAnnotation] = at.UTC().Format(time.RFC3339)
+	return true, nil
+}
+
 // deleteLeftoverCluster deletes the Cluster CR whose release the cleaner deleted and
 // whose uninstall is done, after removing the label from it and its referenced objects,
 // and retries the release's other leftovers.
 func deleteLeftoverCluster(ctx context.Context, log logr.Logger, client ctrlclient.Client, pd *preventDeletionClearer, cluster *capi.Cluster) error {
-	finishClusterDeletion(ctx, log, client, pd, cluster)
+	// the cache may not have seen a release that exists
+	_, release, err := lookupRelease(ctx, pd.reader, cluster)
+	if err != nil {
+		log.Error(err, "Unable to get release for cluster")
+		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		return err
+	}
+	if release != nil {
+		log.Info(fmt.Sprintf("%s/%s still exists. The Cluster CR stays", release.GetNamespace(), release.GetName()))
+		return nil
+	}
+	if keep := finishClusterDeletion(ctx, log, client, pd, cluster); keep {
+		return nil
+	}
 	if reason := pd.keepReason(cluster, "", nil); reason != "" {
 		log.Info(fmt.Sprintf("%s. The Cluster CR the uninstall left stays", reason))
 		return nil
@@ -293,25 +352,38 @@ func deleteLeftoverCluster(ctx context.Context, log logr.Logger, client ctrlclie
 // a cleaner-started deletion may not have completed: the prevent-deletion label on the
 // Cluster's infrastructure and control plane objects, the chart's OCIRepository (the
 // one the HelmRelease references, or once it is gone, the one recorded on the Cluster),
-// and the cluster's ConfigMaps. Failures are logged and retried on the next reconcile.
-func finishClusterDeletion(ctx context.Context, log logr.Logger, client ctrlclient.Client, pd *preventDeletionClearer, cluster *capi.Cluster) {
-	if _, err := pd.clearClusterObjects(ctx, log, client, cluster); err != nil {
+// and the cluster's ConfigMaps. It touches the OCIRepository and ConfigMaps only while
+// the release is being deleted or gone, and nothing at all when an infrastructure or
+// control plane object is GitOps-managed; it then returns true. Failures are logged and
+// retried on the next reconcile.
+func finishClusterDeletion(ctx context.Context, log logr.Logger, client ctrlclient.Client, pd *preventDeletionClearer, cluster *capi.Cluster) bool {
+	keep, err := pd.clearClusterObjects(ctx, log, client, cluster)
+	if err != nil {
 		log.Error(err, "unable to remove the prevent-deletion label from the cluster's objects")
 		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
 	}
+	if keep {
+		return true
+	}
 	if hasChartAnnotations(cluster) || hasHelmReleaseLabels(cluster) {
-		_, release, err := lookupRelease(ctx, client, cluster)
+		// from the API server: never act on a cache that has not seen a live release
+		_, release, err := lookupRelease(ctx, pd.reader, cluster)
 		switch {
 		case err != nil:
 			log.Error(err, "Unable to get release for cluster")
 			ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+			return false
 		case release != nil:
-			// never touch the OCIRepository of a release that is not being deleted
+			// never touch the objects of a release that is not being deleted, or must be kept
 			if release.GetDeletionTimestamp().IsZero() {
-				log.Info(fmt.Sprintf("%s/%s is not being deleted. Its OCIRepository will be kept", release.GetNamespace(), release.GetName()))
-				break
+				log.Info(fmt.Sprintf("%s/%s is not being deleted. Its OCIRepository and ConfigMaps will be kept", release.GetNamespace(), release.GetName()))
+				return false
 			}
-			if key, ok := chartRefKey(release); ok && releaseKeepReason(release) == "" {
+			if reason := releaseKeepReason(release); reason != "" {
+				log.Info(fmt.Sprintf("%s/%s: %s. Its OCIRepository and ConfigMaps will be kept", release.GetNamespace(), release.GetName(), reason))
+				return false
+			}
+			if key, ok := chartRefKey(release); ok {
 				deleteChartRefOCIRepository(ctx, log, client, pd, cluster, ctrlclient.ObjectKeyFromObject(release), key)
 			}
 		default:
@@ -321,6 +393,7 @@ func finishClusterDeletion(ctx context.Context, log logr.Logger, client ctrlclie
 		}
 	}
 	_ = deleteClusterConfigMaps(ctx, log, client, pd, cluster)
+	return false
 }
 
 // deleteClusterConfigMaps deletes the cluster's ConfigMaps, leaving GitOps-managed ones
@@ -364,7 +437,7 @@ func clusterConfigMapSelector(cluster *capi.Cluster) labels.Selector {
 // the Helm release annotations, unless the cluster carries the Flux origin labels,
 // and otherwise, or when there is no such App CR, the HelmRelease. It returns a nil
 // object when neither exists.
-func lookupRelease(ctx context.Context, c ctrlclient.Client, cluster *capi.Cluster) (string, ctrlclient.Object, error) {
+func lookupRelease(ctx context.Context, c ctrlclient.Reader, cluster *capi.Cluster) (string, ctrlclient.Object, error) {
 	if hasChartAnnotations(cluster) && !hasHelmReleaseLabels(cluster) {
 		app := &gsapplication.App{}
 		err := c.Get(ctx, getClusterAppNamespacedName(cluster), app)
@@ -454,6 +527,17 @@ func deleteRelease(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd
 			ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
 			return releaseErrored, obj, err
 		}
+		// the cleaner annotated the release right before deleting it: marking the Cluster
+		// failed, or the pod restarted, after the delete
+		if at, ok := ownDeletion(obj); !marked && ok {
+			log.Info("The cleaner deleted the release but did not mark the cluster. Marking it now")
+			if err := markDeletedByCleaner(ctx, c, cluster, obj, at); err != nil {
+				log.Error(err, "unable to mark the cluster as deleted by cluster-cleaner")
+				ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+				return releaseErrored, obj, err
+			}
+			marked = true
+		}
 		if !marked {
 			IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
 			log.Info(fmt.Sprintf("%s %s/%s is being deleted by someone else. Cluster will be ignored for deletion", kind, obj.GetNamespace(), obj.GetName()))
@@ -486,6 +570,13 @@ func deleteRelease(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd
 		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
 		return releaseErrored, obj, err
 	}
+	// annotate the release too, so a later pass recognises the deletion as the cleaner's
+	// even if marking the Cluster below fails; only a release that is deleting counts
+	if err := pd.annotateRelease(ctx, c, kind, obj); err != nil {
+		log.Error(err, fmt.Sprintf("unable to annotate %s", kind))
+		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		return releaseErrored, obj, err
+	}
 
 	if err := deleteReleaseObj(ctx, log, c, cluster, kind, obj); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -495,8 +586,8 @@ func deleteRelease(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd
 	}
 
 	// mark the cluster only now, so a mark always means the cleaner deleted the release.
-	// If this fails, the leftovers are retried only while the release still exists.
-	if err := markDeletedByCleaner(ctx, c, cluster, obj); err != nil {
+	// If this fails, the next pass marks it from the release's annotation.
+	if err := markDeletedByCleaner(ctx, c, cluster, obj, time.Now()); err != nil {
 		log.Error(err, "unable to mark the cluster as deleted by cluster-cleaner")
 		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
 	}
@@ -615,7 +706,7 @@ func ociRepositoryStillReferenced(ctx context.Context, c ctrlclient.Client, dele
 		if other.Name == deleting.Name && other.Namespace == deleting.Namespace {
 			continue
 		}
-		if other.Spec.ChartRef == nil || other.Spec.ChartRef.Kind != "OCIRepository" {
+		if other.Spec.ChartRef == nil || other.Spec.ChartRef.Kind != sourcev1.OCIRepositoryKind {
 			continue
 		}
 		if ociRepositoryKey(other.Spec.ChartRef, other.Namespace) == ociKey {

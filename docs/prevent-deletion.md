@@ -43,24 +43,23 @@ When deleting a cluster, it also keeps:
 
 ## Finishing a deletion
 
-Right after deleting a cluster's release, the cleaner sets the `cluster-cleaner.giantswarm.io/deleted-at` annotation on the Cluster, and records the release's OCIRepository in `cluster-cleaner.giantswarm.io/oci-repository`. The annotation always means the cleaner deleted the release. The cleaner decides whether a release is already deleting, and whether the Cluster is marked, from the API server, not its cache, so it never deletes or counts a release twice.
+Right before deleting a cluster's release, the cleaner sets the `cluster-cleaner.giantswarm.io/deleting` annotation on the release (only with the switch on). Right after, it sets the `cluster-cleaner.giantswarm.io/deleted-at` annotation on the Cluster, and records the release's OCIRepository in `cluster-cleaner.giantswarm.io/oci-repository`. The Cluster annotation always means the cleaner deleted the release. If setting it fails, or the pod restarts in between, the next pass, also once the Cluster is deleting, finds the deleting release with the cleaner's annotation and marks the Cluster then, with the release's time. A release counts as the cleaner's only if it started deleting within 10 minutes of that annotation, so one whose delete failed is not adopted when someone else deletes it later. Once the release is gone, a failed mark can no longer be recovered. The cleaner decides whether a release is already deleting, and whether the Cluster is marked, from the API server, not its cache, so it never deletes or counts a release twice.
 
 Until the Cluster is gone, every minute once the Cluster is deleting (every 5 minutes before that), the cleaner then:
 
 - removes the label again from the Cluster's infrastructure and control plane objects,
-- retries deleting the OCIRepository with its ResourceSet and providers, while the release is deleting or after it is gone, never while it is live,
-- retries deleting the ConfigMaps,
+- retries deleting the OCIRepository with its ResourceSet and providers, and the ConfigMaps, while the release is deleting or after it is gone, never while it is live, suspended, GitOps-managed or rendered by a ResourceSet,
 - deletes the Cluster itself if the uninstall finished but left it, for example because something put its label back.
 
-It deletes a ResourceSet's providers before the ResourceSet, so a failure leaves something to retry from. It stops as soon as the cluster gets `keep-until`, the ignore annotation or the Flux label, and 7 days after the mark.
+It deletes a ResourceSet's providers before the ResourceSet, so a failure leaves something to retry from. It does nothing while an infrastructure or control plane object is GitOps-managed, and then checks again hourly. It deletes the leftover Cluster CR only once the API server, not the cache, shows the release gone. It stops as soon as the cluster gets `keep-until`, the ignore annotation or the Flux label, and 7 days after the mark, whether or not the Cluster is deleting yet.
 
-Leftovers are only retried while the Cluster exists, as the cleaner adds no finalizer to it: an OCIRepository whose delete still fails when the Cluster is gone stays, with its label. If marking the Cluster fails after the release is deleted, the cleaner logs it, and retries leftovers only while the release exists.
+Leftovers are only retried while the Cluster exists, as the cleaner adds no finalizer to it: an OCIRepository whose delete still fails when the Cluster is gone stays, with its label. With the switch off, the cleaner does not annotate the release, so if marking the Cluster fails it does not recognise the deletion as its own; there are no labels to remove then, only unlabelled leftovers.
 
 If a step fails after the labels are removed, the cluster can be left without its labels and not deleted; the next reconcile continues, unless someone keeps the cluster in between. Add the label back to protect it outside the cleaner.
 
 ## Audit
 
 - Each removal is a `PreventDeletionLabelRemoved` event on the Cluster, a log line, and a count in the `prevent_deletion_cleared_total` metric. A label already gone on the server is not counted. Kubernetes may merge many similar events into one; the logs and metric keep each.
-- `deletion_succeeded_total` counts a cluster once, when its release is deleted. `deletion_pending_total` counts only deleting clusters the cleaner did not start deleting, and in dry run every deleting cluster.
+- `deletion_succeeded_total` counts a cluster once, when its release is deleted. `deletion_pending_total` counts the times a deleting cluster was reconciled that the cleaner is not finishing: one someone else deleted, a vintage cluster, or any deleting cluster in dry run.
 - The `ClusterMarkedForDeletion` warning an hour before the deletion says that the label does not keep the cluster.
-- In dry run, the cleaner logs each label a real run would remove (`DryRun: would remove label …`), each ResourceSet and ResourceSetInputProvider it would delete (`DryRun: would delete …`), and each cluster it would skip for a label it may not remove or a release someone else is deleting (`DryRun: would skip the cluster …`). Clusters kept for other reasons are logged as in a real run.
+- In dry run, the cleaner logs each label a real run would remove (`DryRun: would remove label …`), each ResourceSet and ResourceSetInputProvider it would delete (`DryRun: would delete …`), and each cluster it would skip for a label it may not remove or a release someone else is deleting (`DryRun: would skip the cluster …`). Clusters kept for other reasons are logged as in a real run. Dry run does not report what the cleaner would retry for a deletion a real run started, such as deleting a Cluster CR the uninstall left.

@@ -566,12 +566,23 @@ func deleteRelease(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd
 			ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
 			return releaseErrored, obj, err
 		}
-		marked := server != nil && markedByCleaner(server)
+		// the cache may not have seen that the Cluster is gone
+		if server == nil {
+			log.Info("Cluster is gone. Nothing left to do")
+			return releaseIgnored, obj, nil
+		}
+		// decide on the API server's copy: the cache may not have seen a mark or keep rule
+		server.DeepCopyInto(cluster)
+		marked := markedByCleaner(cluster)
+		if marked {
+			if reason := finishKeepReason(cluster); reason != "" {
+				log.Info(fmt.Sprintf("%s. Cluster-cleaner will not finish deleting it", reason))
+				return releaseIgnored, obj, nil
+			}
+		}
 		// the cleaner annotated the release right before deleting it: marking the Cluster
 		// failed, or the pod restarted, after the delete
-		if at, ok := ownDeletion(obj); !marked && ok && server != nil {
-			// decide on the API server's copy: the cache may not have seen a keep rule
-			server.DeepCopyInto(cluster)
+		if at, ok := ownDeletion(obj); !marked && ok {
 			if reason := clusterKeepReason(cluster); reason != "" {
 				log.Info(fmt.Sprintf("%s. The cleaner deleted the release, but will not mark the cluster", reason))
 				return releaseIgnored, obj, nil

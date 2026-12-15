@@ -18,11 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Leave GitOps-managed ConfigMaps of a cluster alone when deleting it.
 - Leave clusters whose HelmRelease is suspended alone: deleting a suspended HelmRelease skips the Helm uninstall and would leave the cluster running.
 - Skip a cluster whose Cluster or release carries the `giantswarm.io/prevent-deletion` label while the cleaner may not remove it, instead of starting an uninstall that Kyverno stops half way, and leave labelled ConfigMaps out of the delete.
-- Mark a Cluster whose release the cleaner deleted with `cluster-cleaner.giantswarm.io/deleted-at` (and the release with `cluster-cleaner.giantswarm.io/deleting`, so a failed mark is recovered), and retry what the deletion left behind until the Cluster is gone or 7 days have passed, deleting the Cluster itself if the uninstall left it. Decide on the release and the mark from the API server, so a release is never deleted or counted twice, and leave clusters whose release someone else is deleting alone.
+- Mark a Cluster whose release the cleaner deleted with `cluster-cleaner.giantswarm.io/deleted-at` (and, with the switch on and outside `org-giantswarm`, the release with `cluster-cleaner.giantswarm.io/deleting`, so a failed mark is recovered), and retry what the deletion left behind until the Cluster is gone or 7 days have passed, deleting the Cluster itself if the uninstall left it. Decide on the release and the mark from the API server, so a release is never deleted or counted twice, and leave clusters whose release someone else is deleting alone.
 - Retry a failed release lookup with backoff instead of waiting for the next Cluster event.
 - Log a cluster without an App or HelmRelease instead of skipping it silently, and log release names as namespace/name.
 - Leave clusters whose HelmRelease a ResourceSet renders alone: flux-operator would render it again.
-- Count `deletion_succeeded_total` once per cluster when its release is deleted, and `deletion_pending_total` only for deleting clusters the cleaner is not finishing.
+- Count `deletion_succeeded_total` at most once per cluster when its release is deleted, and `deletion_pending_total` only for deleting clusters the cleaner has not marked as its own.
 - Leave an OCIRepository outside the cluster's namespace alone when deleting a cluster.
 - Reconcile Clusters on spec, label and annotation changes only, not on status-only updates.
 

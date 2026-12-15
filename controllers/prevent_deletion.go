@@ -261,9 +261,11 @@ func ownDeletion(obj ctrlclient.Object) (time.Time, bool) {
 	if err != nil {
 		return time.Time{}, false
 	}
-	// both times have second precision
+	// The cleaner only annotates a release that is not deleting, so the deletion can
+	// only look earlier than the annotation when the pod's clock is ahead of the API
+	// server's: allow the same window both ways.
 	since := deleting.Sub(at)
-	return at, since >= -time.Second && since <= ownDeletionWindow
+	return at, since >= -ownDeletionWindow && since <= ownDeletionWindow
 }
 
 // markedByCleaner reports whether the cleaner deleted, or started deleting, the
@@ -287,7 +289,21 @@ func markDeletedByCleaner(ctx context.Context, c ctrlclient.Client, cluster *cap
 	if err != nil {
 		return errors.Wrap(err, "unable to build annotation patch")
 	}
-	return errors.Wrap(c.Patch(ctx, cluster, ctrlclient.RawPatch(types.MergePatchType, patch)), "unable to annotate cluster")
+	if err := c.Patch(ctx, cluster, ctrlclient.RawPatch(types.MergePatchType, patch)); err != nil {
+		return errors.Wrap(err, "unable to annotate cluster")
+	}
+	setAnnotation(cluster, deletedByCleanerAnnotation, annotations[deletedByCleanerAnnotation])
+	return nil
+}
+
+// setAnnotation sets an annotation on obj in memory.
+func setAnnotation(obj ctrlclient.Object, key, value string) {
+	annotations := obj.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	annotations[key] = value
+	obj.SetAnnotations(annotations)
 }
 
 // recordedOCIRepository returns the OCIRepository markDeletedByCleaner recorded.
@@ -309,6 +325,13 @@ func finishKeepReason(cluster *capi.Cluster) string {
 	if time.Since(marked) > finishDeadline {
 		return fmt.Sprintf("It was marked by cluster-cleaner more than %s ago", finishDeadline)
 	}
+	return clusterKeepReason(cluster)
+}
+
+// clusterKeepReason returns why the cluster must be kept now, even if the cleaner
+// started deleting it: it became GitOps-managed, or got the ignore annotation or a
+// keep-until label. It returns "" if nothing keeps it.
+func clusterKeepReason(cluster *capi.Cluster) string {
 	if _, ok := cluster.Labels[fluxLabel]; ok {
 		return fmt.Sprintf("Found label %s", fluxLabel)
 	}

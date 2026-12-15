@@ -83,20 +83,3 @@ func TestUnmarkedClusterWithGitOpsReleaseIsCountedAsIgnored(t *testing.T) {
 		t.Errorf("expected an unmarked cluster to count as ignored once, grew by %v", got)
 	}
 }
-
-func TestMarkedClusterWithRecreatedReleaseIsNotCountedAsSucceededAgain(t *testing.T) {
-	cluster := protectedCluster()
-	cluster.Annotations = map[string]string{deletedByCleanerAnnotation: markedAt()}
-	hr := protectedHelmRelease(nil)
-	c := newKyvernoClient(cluster, hr)
-	succeeded := counterValue(t, SuccessTotal)
-
-	reconcileWith(t, c, cluster, false)
-
-	if !deleted(t, c, hr) {
-		t.Fatal("expected the cleaner to delete the recreated release")
-	}
-	if got := counterValue(t, SuccessTotal) - succeeded; got != 0 {
-		t.Errorf("expected a marked cluster not to count as succeeded again, grew by %v", got)
-	}
-}

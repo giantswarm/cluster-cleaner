@@ -38,6 +38,7 @@ const (
 	testVintageVersion = "5.1.1"
 	testChart          = "test-chart"
 	testTrue           = "true"
+	testOther          = "other"
 )
 
 var (
@@ -470,7 +471,7 @@ func TestPreventDeletionSharedInputProviderIsKept(t *testing.T) {
 	hr := protectedHelmRelease(nil)
 	oci := protectedOCIRepository(resourceSetOwner)
 	rs := resourceSet(testName, protected(nil), "shared")
-	other := resourceSet("other", protected(nil), "shared")
+	other := resourceSet(testOther, protected(nil), "shared")
 	rsip := inputProvider("shared", protected(nil))
 	c := newKyvernoClient(cluster, hr, oci, rs, other, rsip)
 
@@ -1048,7 +1049,7 @@ func TestPreventDeletionProviderMaybeReadElsewhereIsKept(t *testing.T) {
 			hr := protectedHelmRelease(nil)
 			oci := protectedOCIRepository(resourceSetOwner)
 			rs := resourceSet(testName, protected(nil), testName)
-			other := resourceSet("other", nil)
+			other := resourceSet(testOther, nil)
 			_ = unstructured.SetNestedMap(other.Object, tc.spec, "spec")
 			rsip := inputProvider(testName, protected(nil))
 			c := newKyvernoClient(cluster, hr, oci, rs, other, rsip)
@@ -2225,8 +2226,19 @@ func TestPreventDeletionFailedInfrastructureReadStopsFinish(t *testing.T) {
 			cm := protectedUserConfig()
 			store := newKyvernoClient(cluster, aws, cm)
 			c := withoutUnstructuredReads(store, apierrors.NewServiceUnavailable("try again"))
+			errs := counterValue(t, ErrorsTotal)
 
 			res := reconcileOnce(c, cluster, reconcileOptions{})
+
+			if res.err != nil {
+				t.Fatalf("expected the failure to be retried by requeue, got %v", res.err)
+			}
+			if got := counterValue(t, ErrorsTotal) - errs; got != 1 {
+				t.Errorf("expected deletion_errors_total to grow by 1, grew by %v", got)
+			}
+			if !tc.deleting && res.requeueAfter != 5*time.Minute {
+				t.Errorf("expected a retry every 5 minutes, got %v", res.requeueAfter)
+			}
 
 			if (!tc.deleting && deleted(t, store, cluster)) || !hasPreventDeletion(t, store, cluster) {
 				t.Error("expected the Cluster CR to stay, with its label, while its infrastructure cannot be read")
@@ -2266,5 +2278,500 @@ func TestPreventDeletionRecoveryWhileNotDeletingReadsKeepRulesFromServer(t *test
 	}
 	if markedByCleaner(get(t, store, cluster).(*capi.Cluster)) {
 		t.Error("expected a Cluster the server shows as kept not to be marked")
+	}
+}
+
+func TestPreventDeletionFailedReleaseReadRetriesSoon(t *testing.T) {
+	cluster := markedDeletingCluster()
+	aws := protectedAWSCluster()
+	cm := protectedUserConfig()
+	store := newKyvernoClient(cluster, protectedHelmRelease(nil), aws, cm)
+	c := interceptor.NewClient(store, interceptor.Funcs{
+		Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+			if _, ok := obj.(*helmv2.HelmRelease); ok {
+				return apierrors.NewServiceUnavailable("try again")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	errs := counterValue(t, ErrorsTotal)
+
+	res := reconcileOnce(c, cluster, reconcileOptions{})
+
+	if res.err != nil {
+		t.Fatalf("expected the failure to be retried by requeue, got %v", res.err)
+	}
+	if res.requeueAfter != time.Minute {
+		t.Errorf("expected a retry every minute after a failed read, got %v", res.requeueAfter)
+	}
+	if got := counterValue(t, ErrorsTotal) - errs; got != 1 {
+		t.Errorf("expected deletion_errors_total to grow by 1, grew by %v", got)
+	}
+	if !hasPreventDeletionLabel(get(t, store, aws)) || deleted(t, store, cm) {
+		t.Error("expected nothing touched after a failed read")
+	}
+}
+
+func TestPreventDeletionClusterGoneOnServerIsNotCounted(t *testing.T) {
+	cluster := protectedCluster()
+	hr := releaseDeletedAt(time.Minute, 0)
+	store := newKyvernoClient(hr)
+	// the cache still has the Cluster the API server already removed
+	cached := interceptor.NewClient(store, interceptor.Funcs{
+		Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+			if got, ok := obj.(*capi.Cluster); ok {
+				cluster.DeepCopyInto(got)
+				return nil
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	ignored, errs := counterValue(t, IgnoredTotal), counterValue(t, ErrorsTotal)
+
+	res := reconcileOnce(cached, cluster, reconcileOptions{apiReader: store})
+
+	if res.err != nil {
+		t.Fatalf("reconcile failed: %v", res.err)
+	}
+	if counterValue(t, IgnoredTotal) != ignored || counterValue(t, ErrorsTotal) != errs {
+		t.Error("expected a Cluster gone on the server to count nothing")
+	}
+}
+
+func TestPreventDeletionServerMarkWithKeepRuleStops(t *testing.T) {
+	cluster := withInfrastructure(protectedCluster())
+	cluster.Annotations = map[string]string{deletedByCleanerAnnotation: markedAt(), ignoreClusterDeletion: testTrue}
+	hr := releaseDeletedAt(time.Minute, 0)
+	aws := protectedAWSCluster()
+	cm := protectedUserConfig()
+	store := newKyvernoClient(cluster, hr, aws, cm)
+	// the cache has seen neither the mark nor the ignore annotation
+	cached := interceptor.NewClient(store, interceptor.Funcs{
+		Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+			if err := c.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if _, ok := obj.(*capi.Cluster); ok {
+				obj.SetAnnotations(nil)
+			}
+			return nil
+		},
+	})
+
+	errs := counterValue(t, ErrorsTotal)
+
+	res := reconcileOnce(cached, cluster, reconcileOptions{apiReader: store})
+
+	if res.err != nil {
+		t.Fatalf("reconcile failed: %v", res.err)
+	}
+	if !hasPreventDeletionLabel(get(t, store, aws)) || deleted(t, store, cm) || !hasPreventDeletion(t, store, cluster) {
+		t.Error("expected a Cluster the server shows as kept to be left alone")
+	}
+	if counterValue(t, ErrorsTotal) != errs {
+		t.Error("expected stopping a kept cluster to count no error")
+	}
+}
+
+func TestPreventDeletionPartialLabelRemovalIsFinishedNextPass(t *testing.T) {
+	cluster := withInfrastructure(protectedCluster())
+	cluster.Annotations = map[string]string{deletedByCleanerAnnotation: markedAt()}
+	aws := protectedAWSCluster()
+	cm := protectedUserConfig()
+	store := newKyvernoClient(cluster, aws, cm)
+	failed := false
+	c := interceptor.NewClient(store, interceptor.Funcs{
+		Patch: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, patch ctrlclient.Patch, opts ...ctrlclient.PatchOption) error {
+			if _, ok := obj.(*unstructured.Unstructured); ok && !failed {
+				failed = true
+				return apierrors.NewServiceUnavailable("try again")
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+
+	reconcileOnce(c, cluster, reconcileOptions{})
+	if !failed {
+		t.Fatal("expected the AWSCluster patch to fail on the first pass")
+	}
+	if deleted(t, store, cluster) || deleted(t, store, cm) || !hasPreventDeletionLabel(get(t, store, aws)) {
+		t.Fatal("expected the first pass to stop at the failed label removal")
+	}
+	if hasPreventDeletion(t, store, cluster) {
+		t.Fatal("expected the first pass to remove the Cluster's label before the AWSCluster's failed")
+	}
+
+	reconcileOnce(c, get(t, store, cluster).(*capi.Cluster), reconcileOptions{})
+
+	if !deleted(t, store, cluster) || !deleted(t, store, cm) || hasPreventDeletionLabel(get(t, store, aws)) {
+		t.Error("expected the next pass to finish the deletion")
+	}
+}
+
+// cachedWithout is a client whose cache has not seen one annotation of the Cluster.
+func cachedWithout(store ctrlclient.WithWatch, annotation string) ctrlclient.WithWatch {
+	return interceptor.NewClient(store, interceptor.Funcs{
+		Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+			if err := c.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if _, ok := obj.(*capi.Cluster); ok {
+				annotations := obj.GetAnnotations()
+				delete(annotations, annotation)
+				obj.SetAnnotations(annotations)
+			}
+			return nil
+		},
+	})
+}
+
+func TestPreventDeletionKeepRuleOnServerKeepsLeftoverCluster(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		deleting bool
+	}{
+		{name: clusterNotDeleting},
+		{name: clusterDeleting, deleting: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := withInfrastructure(protectedCluster())
+			cluster.Annotations = map[string]string{deletedByCleanerAnnotation: markedAt(), ignoreClusterDeletion: testTrue}
+			if tc.deleting {
+				cluster.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+			}
+			aws := protectedAWSCluster()
+			cm := protectedUserConfig()
+			store := newKyvernoClient(cluster, aws, cm)
+
+			// the cache has the mark, but not the ignore annotation
+			res := reconcileOnce(cachedWithout(store, ignoreClusterDeletion), cluster, reconcileOptions{apiReader: store})
+
+			if res.err != nil {
+				t.Fatalf("reconcile failed: %v", res.err)
+			}
+			if (!tc.deleting && deleted(t, store, cluster)) || !hasPreventDeletion(t, store, cluster) || !hasPreventDeletionLabel(get(t, store, aws)) || deleted(t, store, cm) {
+				t.Error("expected a Cluster the server shows as kept to be left alone")
+			}
+		})
+	}
+}
+
+func TestPreventDeletionReleaseGoneOnServerUsesServerMark(t *testing.T) {
+	cluster := protectedCluster()
+	cluster.Annotations = map[string]string{deletedByCleanerAnnotation: markedAt()}
+	cm := protectedUserConfig()
+	store := newKyvernoClient(cluster, cm)
+	// the cache still has the release and has not seen the mark
+	cachedHR := protectedHelmRelease(nil)
+	cached := interceptor.NewClient(store, interceptor.Funcs{
+		Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+			if hr, ok := obj.(*helmv2.HelmRelease); ok {
+				cachedHR.DeepCopyInto(hr)
+				return nil
+			}
+			if err := c.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if _, ok := obj.(*capi.Cluster); ok {
+				obj.SetAnnotations(nil)
+			}
+			return nil
+		},
+	})
+	ignored := counterValue(t, IgnoredTotal)
+
+	res := reconcileOnce(cached, cluster, reconcileOptions{apiReader: store})
+
+	if res.err != nil {
+		t.Fatalf("reconcile failed: %v", res.err)
+	}
+	if counterValue(t, IgnoredTotal) != ignored {
+		t.Error("expected the cleaner's own deletion not to count as ignored")
+	}
+	if !deleted(t, store, cm) || !deleted(t, store, cluster) {
+		t.Error("expected the leftovers of the cleaner's own deletion to be retried")
+	}
+}
+
+func TestPreventDeletionMarkedClusterKeptIsNotCountedAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(hr *helmv2.HelmRelease)
+		opts  reconcileOptions
+	}{
+		// with the switch off, the label put back on the Cluster keeps it
+		{name: "label put back", setup: func(hr *helmv2.HelmRelease) {}, opts: reconcileOptions{switchOff: true}},
+		{name: "release became GitOps-managed", setup: func(hr *helmv2.HelmRelease) {
+			hr.Labels = protected(map[string]string{fluxLabel: testKustomization})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := protectedCluster()
+			cluster.Annotations = map[string]string{deletedByCleanerAnnotation: markedAt()}
+			hr := protectedHelmRelease(nil)
+			hr.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+			tc.setup(hr)
+			c := newKyvernoClient(cluster, hr)
+			ignored := counterValue(t, IgnoredTotal)
+
+			res := reconcileOnce(c, cluster, tc.opts)
+
+			if res.err != nil {
+				t.Fatalf("reconcile failed: %v", res.err)
+			}
+			if counterValue(t, IgnoredTotal) != ignored {
+				t.Error("expected a cluster the cleaner already counted not to count as ignored again")
+			}
+		})
+	}
+}
+
+func TestPreventDeletionServerOnlyMarkPastDeadlineStops(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mark string
+	}{
+		{name: "older than 7 days", mark: ago(finishDeadline + time.Hour)},
+		{name: "not a time", mark: "yesterday"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := withInfrastructure(protectedCluster())
+			cluster.Annotations = map[string]string{deletedByCleanerAnnotation: tc.mark}
+			hr := protectedHelmRelease(nil)
+			hr.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+			aws := protectedAWSCluster()
+			cm := protectedUserConfig()
+			store := newKyvernoClient(cluster, hr, aws, cm)
+
+			ignored := counterValue(t, IgnoredTotal)
+
+			res := reconcileOnce(cachedWithout(store, deletedByCleanerAnnotation), cluster, reconcileOptions{apiReader: store})
+
+			if res.err != nil {
+				t.Fatalf("reconcile failed: %v", res.err)
+			}
+			if !hasPreventDeletionLabel(get(t, store, aws)) || deleted(t, store, cm) || res.requeueAfter != 0 {
+				t.Error("expected the cleaner to stop on a mark it may no longer finish")
+			}
+			// without the server's mark it would count the release as someone else's
+			if counterValue(t, IgnoredTotal) != ignored {
+				t.Error("expected stopping a marked cluster to count nothing")
+			}
+		})
+	}
+}
+
+// failingClusterReads is a reader whose Cluster reads fail.
+func failingClusterReads(c ctrlclient.WithWatch) ctrlclient.WithWatch {
+	return interceptor.NewClient(c, interceptor.Funcs{
+		Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+			if _, ok := obj.(*capi.Cluster); ok {
+				return apierrors.NewServiceUnavailable("try again")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+}
+
+func TestPreventDeletionDryRunDoesNotReadTheClusterFromTheServer(t *testing.T) {
+	cluster := protectedCluster()
+	c := newKyvernoClient(cluster, protectedHelmRelease(nil))
+
+	res := reconcileOnce(c, cluster, reconcileOptions{dryRun: true, apiReader: failingClusterReads(c)})
+
+	if res.err != nil {
+		t.Errorf("expected dry run not to read the Cluster from the API server, got %v", res.err)
+	}
+}
+
+func TestPreventDeletionFailedServerReadIsReturned(t *testing.T) {
+	cluster := protectedCluster()
+	hr := protectedHelmRelease(nil)
+	c := newKyvernoClient(cluster, hr)
+	errs := counterValue(t, ErrorsTotal)
+
+	res := reconcileOnce(c, cluster, reconcileOptions{apiReader: failingClusterReads(c)})
+
+	if res.err == nil {
+		t.Error("expected the error to be returned, so controller-runtime retries with backoff")
+	}
+	if deleted(t, c, hr) || !hasPreventDeletion(t, c, cluster) {
+		t.Error("expected nothing touched without the API server's copy of the Cluster")
+	}
+	// controller-runtime counts failed reconciles itself
+	if counterValue(t, ErrorsTotal) != errs {
+		t.Error("expected a failed Cluster read not to count as a deletion error")
+	}
+}
+
+func TestPreventDeletionKeptOCIRepositoryListsNothing(t *testing.T) {
+	cluster := markedDeletingCluster()
+	cluster.Labels = map[string]string{fluxHelmReleaseNameLabel: testName, fluxHelmReleaseNamespaceLabel: testNamespace}
+	cluster.Annotations[ociRepositoryAnnotation] = testNamespace + "/" + testChart
+	oci := protectedOCIRepository(nil)
+	store := newKyvernoClient(cluster, oci)
+	lists := 0
+	c := interceptor.NewClient(store, interceptor.Funcs{
+		List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
+			if _, ok := list.(*helmv2.HelmReleaseList); ok {
+				lists++
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+
+	// with the switch off, the labelled OCIRepository is kept
+	res := reconcileOnce(c, cluster, reconcileOptions{switchOff: true})
+
+	if res.err != nil {
+		t.Fatalf("reconcile failed: %v", res.err)
+	}
+
+	if deleted(t, store, oci) {
+		t.Fatal("expected the labelled OCIRepository to be kept")
+	}
+	if lists != 0 {
+		t.Errorf("expected no HelmRelease list for an OCIRepository that is kept anyway, got %d", lists)
+	}
+}
+
+func TestPreventDeletionOCIRepositoryChecksReadTheServer(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(oci *sourcev1.OCIRepository) []ctrlclient.Object
+	}{
+		{name: "GitOps-managed", setup: func(oci *sourcev1.OCIRepository) []ctrlclient.Object {
+			oci.Labels = protected(map[string]string{fluxLabel: testKustomization})
+			return nil
+		}},
+		{name: "referenced by another HelmRelease", setup: func(oci *sourcev1.OCIRepository) []ctrlclient.Object {
+			other := protectedHelmRelease(nil)
+			other.Name = testOther
+			return []ctrlclient.Object{other}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := markedDeletingCluster()
+			hr := protectedHelmRelease(nil)
+			hr.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+			oci := protectedOCIRepository(nil)
+			objs := append([]ctrlclient.Object{cluster, hr, oci, protectedAWSCluster()}, tc.setup(oci)...)
+			store := newKyvernoClient(objs...)
+			// the cache has seen neither the Flux label nor the other HelmRelease
+			cached := interceptor.NewClient(store, interceptor.Funcs{
+				Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+					if err := c.Get(ctx, key, obj, opts...); err != nil {
+						return err
+					}
+					if _, ok := obj.(*sourcev1.OCIRepository); ok {
+						obj.SetLabels(protected(nil))
+					}
+					return nil
+				},
+				List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
+					if err := c.List(ctx, list, opts...); err != nil {
+						return err
+					}
+					if hrs, ok := list.(*helmv2.HelmReleaseList); ok {
+						kept := hrs.Items[:0]
+						for _, item := range hrs.Items {
+							if item.Name != testOther {
+								kept = append(kept, item)
+							}
+						}
+						hrs.Items = kept
+					}
+					return nil
+				},
+			})
+
+			reconcileOnce(cached, cluster, reconcileOptions{apiReader: store})
+
+			if deleted(t, store, oci) || !hasPreventDeletion(t, store, oci) {
+				t.Error("expected the OCIRepository the API server shows as kept to be left alone")
+			}
+		})
+	}
+}
+
+func TestPreventDeletionReferenceOnLaterPageKeepsOCIRepository(t *testing.T) {
+	cluster := markedDeletingCluster()
+	hr := protectedHelmRelease(nil)
+	hr.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	oci := protectedOCIRepository(nil)
+	other := protectedHelmRelease(nil)
+	other.Name = testOther
+	store := newKyvernoClient(cluster, hr, oci, other, protectedAWSCluster())
+	// the API server pages the list: the other reference is on the second page
+	pages := 0
+	server := interceptor.NewClient(store, interceptor.Funcs{
+		List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
+			hrs, ok := list.(*helmv2.HelmReleaseList)
+			if !ok {
+				return c.List(ctx, list, opts...)
+			}
+			if err := c.List(ctx, list, opts...); err != nil {
+				return err
+			}
+			o := (&ctrlclient.ListOptions{}).ApplyOptions(opts)
+			pages++
+			if o.Limit == 0 {
+				return errors.New("expected a paged list")
+			}
+			if pages > 2 {
+				return errors.New("expected the continue token to be passed")
+			}
+			var page []helmv2.HelmRelease
+			for _, item := range hrs.Items {
+				if (item.Name == testOther) == (o.Continue == "page-2") {
+					page = append(page, item)
+				}
+			}
+			hrs.Items = page
+			if o.Continue == "" {
+				hrs.Continue = "page-2"
+			}
+			return nil
+		},
+	})
+
+	res := reconcileOnce(store, cluster, reconcileOptions{apiReader: server})
+
+	if res.err != nil {
+		t.Fatalf("reconcile failed: %v", res.err)
+	}
+	if pages != 2 {
+		t.Fatalf("expected two pages to be read, got %d", pages)
+	}
+	if deleted(t, store, oci) || !hasPreventDeletion(t, store, oci) {
+		t.Error("expected an OCIRepository referenced on a later page to be kept")
+	}
+}
+
+func TestPreventDeletionDryRunReadsTheOCIRepositoryFromTheServer(t *testing.T) {
+	cluster := protectedCluster()
+	hr := protectedHelmRelease(nil)
+	oci := protectedOCIRepository(map[string]string{fluxLabel: testKustomization})
+	store := newKyvernoClient(cluster, hr, oci)
+	// the cache has not seen the Flux label
+	cached := interceptor.NewClient(store, interceptor.Funcs{
+		Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+			if err := c.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if _, ok := obj.(*sourcev1.OCIRepository); ok {
+				obj.SetLabels(protected(nil))
+			}
+			return nil
+		},
+	})
+
+	res := reconcileOnce(cached, cluster, reconcileOptions{dryRun: true, apiReader: store})
+
+	if n := countContaining(res.logs, "DryRun: would remove label", sourcev1.OCIRepositoryKind); n != 0 {
+		t.Errorf("expected dry run not to report a GitOps-managed OCIRepository, got %d lines", n)
+	}
+	if countContaining(res.logs, "in OCIRepository. It will be kept") != 1 {
+		t.Error("expected dry run to keep the OCIRepository for its Flux label on the API server")
 	}
 }

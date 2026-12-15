@@ -18,11 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Leave GitOps-managed ConfigMaps of a cluster alone when deleting it.
 - Leave clusters whose HelmRelease is suspended alone: deleting a suspended HelmRelease skips the Helm uninstall and would leave the cluster running.
 - Skip a cluster whose Cluster or release carries the `giantswarm.io/prevent-deletion` label while the cleaner may not remove it, instead of starting an uninstall that Kyverno stops half way, and leave labelled ConfigMaps out of the delete.
-- Mark a Cluster whose release the cleaner deleted with `cluster-cleaner.giantswarm.io/deleted-at` (and, with the switch on and outside `org-giantswarm`, the release with `cluster-cleaner.giantswarm.io/deleting`, so a failed mark is recovered), and retry what the deletion left behind until the Cluster is gone or 7 days have passed, deleting the Cluster itself if the uninstall left it. Decide on the release and the mark from the API server, so a release is never deleted or counted twice, and leave clusters whose release someone else is deleting alone.
+- Mark a Cluster whose release the cleaner deleted with `cluster-cleaner.giantswarm.io/deleted-at` (and, with the switch on and outside `org-giantswarm`, the release with `cluster-cleaner.giantswarm.io/deleting`, so a failed mark is recovered), and retry what the deletion left behind until the Cluster is gone or 7 days have passed, deleting the Cluster itself if the uninstall left it. Outside dry run, read the Cluster from the API server and decide on the release and its OCIRepository as the API server has them, so a keep rule the cache has not seen counts and a release is never deleted twice, and leave clusters whose release someone else is deleting alone.
 - Retry a failed release lookup with backoff instead of waiting for the next Cluster event.
 - Log a cluster without an App or HelmRelease instead of skipping it silently, and log release names as namespace/name.
 - Leave clusters whose HelmRelease a ResourceSet renders alone: flux-operator would render it again.
-- Count `deletion_succeeded_total` at most once per cluster when its release is deleted, and `deletion_pending_total` only for deleting clusters the cleaner has not marked as its own.
+- Count `deletion_succeeded_total` once per delete of a cluster's release, not on every retry, and `deletion_pending_total` only for deleting clusters the cleaner has not marked as its own.
 - Leave an OCIRepository outside the cluster's namespace alone when deleting a cluster.
 - Reconcile Clusters on spec, label and annotation changes only, not on status-only updates.
 
@@ -30,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Delete clusters that carry the `giantswarm.io/prevent-deletion` label, which `kubectl gs template cluster` sets by default since v7.0.0, when `clusterCleaner.clearPreventDeletion` is on. The cleaner removes the label from the Cluster, its infrastructure and control plane objects, its HelmRelease or App, OCIRepository and ConfigMaps right before deleting them, as the Kyverno deletion-prevention policy refuses the deletes otherwise.
 - Delete the ResourceSet and ResourceSetInputProviders that render a migrated cluster's OCIRepository when `clusterCleaner.clearPreventDeletion` is on, so the OCIRepository is not rendered again after the cleaner deletes it. The ResourceSet is deleted only if its inventory lists the OCIRepository and nothing else. The chart grants the permissions this needs only when the switch is on.
-- Do not count a cluster the cleaner marked in `deletion_ignored_total` on later passes, and do not count it in `deletion_succeeded_total` again when its release comes back and is deleted again.
+- Do not count a cluster the cleaner marked in `deletion_ignored_total` on later passes, whatever keeps it: its keep rules, a GitOps-managed release that came back, or a label it may not remove.
 
 ## [0.13.0] - 2026-12-08
 

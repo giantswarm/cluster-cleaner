@@ -119,14 +119,14 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, cluster *capi.Cluster
 
 	// ignore GitOps-managed resources
 	if _, ok := cluster.Labels[fluxLabel]; ok {
-		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		countIgnored(cluster)
 		log.Info(fmt.Sprintf("Found label %s. Cluster will be ignored for deletion", fluxLabel))
 		return ctrl.Result{}, nil
 	}
 
 	// ignore cluster from being deleted if ignore annotation is set
 	if _, ok := cluster.Annotations[ignoreClusterDeletion]; ok {
-		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		countIgnored(cluster)
 		log.Info(fmt.Sprintf("Found annotation %s. Cluster will be ignored for deletion", ignoreClusterDeletion))
 		return ctrl.Result{}, nil
 	}
@@ -140,7 +140,7 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, cluster *capi.Cluster
 			return ctrl.Result{}, nil
 		}
 		if time.Now().UTC().Before(t.AddDate(0, 0, 1)) {
-			IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+			countIgnored(cluster)
 			log.Info(fmt.Sprintf("Found label %s. Cluster will be ignored for deletion", keepUntil))
 			return ctrl.Result{RequeueAfter: 24 * time.Hour}, nil
 		}
@@ -199,7 +199,7 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, cluster *capi.Cluster
 
 func deleteVintageCluster(ctx context.Context, log logr.Logger, client ctrlclient.Client, pd *preventDeletionClearer, cluster *capi.Cluster) error {
 	if reason := pd.keepReason(cluster, "", nil); reason != "" {
-		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		countIgnored(cluster)
 		log.Info(fmt.Sprintf("%s. Cluster will be ignored for deletion", reason))
 		return nil
 	}
@@ -211,7 +211,7 @@ func deleteVintageCluster(ctx context.Context, log logr.Logger, client ctrlclien
 		return err
 	}
 	if keep {
-		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		countIgnored(cluster)
 		return nil
 	}
 	if err := client.Delete(ctx, cluster, ctrlclient.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
@@ -233,7 +233,7 @@ func deleteVintageCluster(ctx context.Context, log logr.Logger, client ctrlclien
 func deleteClusterApp(ctx context.Context, log logr.Logger, client ctrlclient.Client, pd *preventDeletionClearer, cluster *capi.Cluster) (bool, error) {
 	// CAPI-based cluster but without Helm annotation? weird! should not happen; if do, we have log it
 	if !hasChartAnnotations(cluster) && !hasHelmReleaseLabels(cluster) {
-		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		countIgnored(cluster)
 		log.Info("Chart annotation not found for CAPI-based cluster. Cluster will be ignored for deletion")
 		return false, nil
 	}
@@ -252,6 +252,8 @@ func deleteClusterApp(ctx context.Context, log logr.Logger, client ctrlclient.Cl
 		// returned, so controller-runtime retries with backoff
 		return false, err
 	}
+	// a cluster the cleaner marked is counted already: as deleted when it marked it
+	counted := markedByCleaner(cluster)
 	result := releaseGone
 	if release != nil {
 		result, release, err = deleteRelease(ctx, log, client, pd, cluster, kind, release)
@@ -266,7 +268,7 @@ func deleteClusterApp(ctx context.Context, log logr.Logger, client ctrlclient.Cl
 		return true, nil
 	case releaseGone:
 		if !markedByCleaner(cluster) {
-			IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+			countIgnored(cluster)
 			log.Info("No App or HelmRelease found for cluster. Cluster will be ignored for deletion")
 			return false, nil
 		}
@@ -274,7 +276,10 @@ func deleteClusterApp(ctx context.Context, log logr.Logger, client ctrlclient.Cl
 		// CR, for example because its label was put back: delete it directly
 		return true, deleteLeftoverCluster(ctx, log, client, pd, cluster)
 	case releaseDeleted:
-		SuccessTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		// also the deletion of a release that came back after the cleaner deleted it
+		if !counted {
+			SuccessTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		}
 	}
 
 	// also after an earlier reconcile deleted the release: retry what it may have left
@@ -545,14 +550,14 @@ func deleteRelease(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd
 	}
 
 	if reason := releaseKeepReason(obj); reason != "" {
-		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		countIgnored(cluster)
 		log.Info(fmt.Sprintf("%s %s/%s: %s. Cluster will be ignored for deletion", kind, obj.GetNamespace(), obj.GetName(), reason))
 		return releaseIgnored, obj, nil
 	}
 	// with the label in place and no permission to remove it, deleting the release would
 	// start an uninstall that Kyverno stops half way
 	if reason := pd.keepReason(cluster, kind, obj); reason != "" {
-		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		countIgnored(cluster)
 		log.Info(fmt.Sprintf("%s. Cluster will be ignored for deletion", reason))
 		return releaseIgnored, obj, nil
 	}
@@ -590,7 +595,7 @@ func deleteRelease(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd
 			marked = true
 		}
 		if !marked {
-			IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+			countIgnored(cluster)
 			log.Info(fmt.Sprintf("%s %s/%s is being deleted by someone else. Cluster will be ignored for deletion", kind, obj.GetNamespace(), obj.GetName()))
 			return releaseIgnored, obj, nil
 		}
@@ -611,7 +616,7 @@ func deleteRelease(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd
 		if !obj.GetDeletionTimestamp().IsZero() {
 			return releaseWaiting, obj, nil
 		}
-		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		countIgnored(cluster)
 		return releaseIgnored, obj, nil
 	}
 	if !obj.GetDeletionTimestamp().IsZero() {

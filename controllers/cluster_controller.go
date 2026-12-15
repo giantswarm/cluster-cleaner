@@ -548,7 +548,7 @@ const (
 	releaseDeleting                      // CR was already being deleted by an earlier reconcile
 	releaseDeleted                       // CR was deleted by this reconcile
 	releaseGone                          // CR does not exist on the server
-	releaseWaiting                       // the cleaner's own deletion, waiting on a GitOps-managed object
+	releaseWaiting                       // check again later: the cleaner's own deletion waits on a GitOps-managed object, or a delete conflicted
 )
 
 // finishResult says how far finishClusterDeletion got.
@@ -585,14 +585,13 @@ func releaseKeepReason(obj ctrlclient.Object) string {
 // deleting it. It logs and counts why, unless the cleaner counted the cluster already.
 func releaseChanged(log logr.Logger, pd *preventDeletionClearer, cluster *capi.Cluster, kind string, obj ctrlclient.Object, counted bool) bool {
 	var why string
-	switch {
-	case releaseKeepReason(obj) != "":
-		why = fmt.Sprintf("%s %s/%s: %s", kind, obj.GetNamespace(), obj.GetName(), releaseKeepReason(obj))
-	case pd.keepReason(nil, kind, obj) != "":
-		why = pd.keepReason(nil, kind, obj)
-	case !obj.GetDeletionTimestamp().IsZero():
+	if reason := releaseKeepReason(obj); reason != "" {
+		why = fmt.Sprintf("%s %s/%s: %s", kind, obj.GetNamespace(), obj.GetName(), reason)
+	} else if reason := pd.keepReason(nil, kind, obj); reason != "" {
+		why = reason
+	} else if !obj.GetDeletionTimestamp().IsZero() {
 		why = fmt.Sprintf("%s %s/%s is being deleted by someone else", kind, obj.GetNamespace(), obj.GetName())
-	default:
+	} else {
 		return false
 	}
 	if !counted {
@@ -606,8 +605,8 @@ func releaseChanged(log logr.Logger, pd *preventDeletionClearer, cluster *capi.C
 // rules apply regardless of kind.
 //
 // It decides on the release as the API server has it, and on the cluster as the caller
-// read it from the API server, not the cache,
-// so it neither deletes nor counts a release twice, and it returns the release as read.
+// read it from the API server, not the cache, so it neither deletes nor counts a release
+// twice, and it returns the release as read.
 func deleteRelease(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd *preventDeletionClearer, cluster *capi.Cluster, kind string, cached ctrlclient.Object) (releaseResult, ctrlclient.Object, error) {
 	obj, err := pd.fresh(ctx, cached)
 	if err != nil {
@@ -670,6 +669,26 @@ func deleteRelease(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd
 		log.Info(fmt.Sprintf("%s %s/%s is already being deleted", kind, obj.GetNamespace(), obj.GetName()))
 	}
 
+	// a keep rule added or a deletion started since the first read: read a release that is
+	// not being deleted again before anything of the cluster loses its label, and check it
+	// again on the answer of the release's own patches, so a release that is stopped is
+	// left as it was
+	if obj.GetDeletionTimestamp().IsZero() {
+		latest, err := pd.fresh(ctx, obj)
+		if err != nil {
+			log.Error(err, fmt.Sprintf("unable to get %s for cluster", kind))
+			ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+			return releaseErrored, obj, err
+		}
+		if latest == nil {
+			return releaseGone, obj, nil
+		}
+		obj = latest
+		if releaseChanged(log, pd, cluster, kind, obj, counted) {
+			return releaseIgnored, obj, nil
+		}
+	}
+
 	// Deleting the release uninstalls the chart, which deletes the Cluster CR it renders,
 	// and CAPI then deletes the infrastructure and control plane objects: all must lose
 	// the prevent-deletion label first, or Kyverno refuses the deletes.
@@ -693,23 +712,6 @@ func deleteRelease(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd
 
 	log.Info(fmt.Sprintf("Cluster has exceeded the default time to live (%s) and will be deleted", defaultTTL))
 
-	// a keep rule added since the reads above, on the release or on the cluster: read the
-	// release again before its label is removed or it is annotated, and check it again on
-	// the answer of those patches, so a release that is stopped is left as it was
-	latest, err := pd.fresh(ctx, obj)
-	if err != nil {
-		log.Error(err, fmt.Sprintf("unable to get %s for cluster", kind))
-		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
-		return releaseErrored, obj, err
-	}
-	if latest == nil {
-		return releaseGone, obj, nil
-	}
-	obj = latest
-	if releaseChanged(log, pd, cluster, kind, obj, counted) {
-		return releaseIgnored, obj, nil
-	}
-
 	if err := pd.clear(ctx, log, c, kind, obj); err != nil {
 		log.Error(err, fmt.Sprintf("unable to remove the prevent-deletion label from %s", kind))
 		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
@@ -732,9 +734,11 @@ func deleteRelease(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd
 	if err != nil {
 		log.Error(err, "unable to get cluster")
 		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		pd.unannotateRelease(ctx, log, c, obj)
 		return releaseErrored, obj, err
 	}
 	if server == nil {
+		log.Info("Cluster is gone. The release stays")
 		pd.unannotateRelease(ctx, log, c, obj)
 		return releaseIgnored, obj, nil
 	}
@@ -752,7 +756,9 @@ func deleteRelease(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd
 			return releaseGone, obj, nil
 		}
 		if apierrors.IsConflict(err) {
-			// changed since it was read: check it again on the next pass
+			// changed since it was read, maybe deleted by someone else: the cleaner's
+			// annotation must not make a later pass take that for its own deletion
+			pd.unannotateRelease(ctx, log, c, obj)
 			return releaseWaiting, obj, nil
 		}
 		return releaseErrored, obj, err

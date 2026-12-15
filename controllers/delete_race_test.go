@@ -54,6 +54,11 @@ func update(t *testing.T, c ctrlclient.Client, obj ctrlclient.Object, change fun
 	}
 }
 
+func hasAnnotation(obj ctrlclient.Object, key string) bool {
+	_, ok := obj.GetAnnotations()[key]
+	return ok
+}
+
 func addKeepUntil(obj ctrlclient.Object) {
 	l := obj.GetLabels()
 	l[keepUntil] = time.Now().AddDate(0, 0, 1).Format(keepUntilTimeLayout)
@@ -266,18 +271,13 @@ func TestDeleteRaceReleaseDeletedBySomeoneElseInTheWindowIsNotAdopted(t *testing
 		t.Errorf("expected no error, got %v", res.err)
 	}
 	if hasAnnotation(get(t, store, hr), releaseDeletedByCleanerAnnotation) {
-		t.Error("expected the release not to be annotated as the cleaner's own: it stopped before touching it")
+		t.Error("expected the annotation to be taken off again: the cleaner stopped after annotating the release")
 	}
 	// the next pass must not adopt the deletion either
 	reconcileOnce(store, get(t, store, cluster).(*capi.Cluster), reconcileOptions{})
 	if markedByCleaner(get(t, store, cluster).(*capi.Cluster)) {
 		t.Error("expected the Cluster not to be marked: someone else deleted the release")
 	}
-}
-
-func hasAnnotation(obj ctrlclient.Object, key string) bool {
-	_, ok := obj.GetAnnotations()[key]
-	return ok
 }
 
 func TestDeleteRaceReleaseLabelledInTheWindowWhileSwitchedOffIsKept(t *testing.T) {
@@ -313,5 +313,73 @@ func TestDeleteRaceReleaseLabelledInTheWindowWhileSwitchedOffIsKept(t *testing.T
 	}
 	if deleted(t, store, hr) {
 		t.Error("expected the labelled release to be kept")
+	}
+}
+
+// A release that is suspended between the cleaner's two reads is stopped before the
+// cluster's objects lose their labels.
+func TestDeleteRaceReleaseSuspendedBeforeAnyLabelIsRemovedKeepsTheLabels(t *testing.T) {
+	cluster := protectedCluster()
+	hr := protectedHelmRelease(nil)
+	store := newKyvernoClient(cluster, hr)
+	reads := 0
+	reader := interceptor.NewClient(store, interceptor.Funcs{
+		Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+			if isHelmRelease(obj) {
+				reads++
+				// the second read is the one before the first label is removed
+				if reads == 2 {
+					update(t, store, hr, suspend)
+				}
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+
+	reconcileOnce(store, cluster, reconcileOptions{apiReader: reader})
+
+	if reads < 2 {
+		t.Fatalf("expected the cleaner to read the release twice, read it %d times", reads)
+	}
+	if deleted(t, store, hr) {
+		t.Error("expected the suspended release to be kept")
+	}
+	for _, obj := range []ctrlclient.Object{cluster, hr} {
+		if !hasPreventDeletion(t, store, obj) {
+			t.Errorf("expected %s to keep its label: the release was stopped before anything lost it", obj.GetName())
+		}
+	}
+}
+
+// A delete that conflicts because someone else deleted the release must not leave the
+// cleaner's annotation behind: the next pass would take that deletion for its own.
+func TestDeleteRaceConflictOnDeleteDoesNotLeaveTheAnnotation(t *testing.T) {
+	cluster := protectedCluster()
+	hr := protectedHelmRelease(nil)
+	store := newKyvernoClient(cluster, hr)
+	changed := false
+	c := interceptor.NewClient(store, interceptor.Funcs{
+		Delete: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.DeleteOption) error {
+			if isHelmRelease(obj) && !changed {
+				changed = true
+				if err := store.Delete(ctx, get(t, store, hr)); err != nil {
+					t.Fatalf("unable to delete the release: %v", err)
+				}
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	})
+
+	reconcileOnce(c, cluster, reconcileOptions{})
+
+	if !changed {
+		t.Fatal("expected the cleaner to try to delete the release")
+	}
+	if hasAnnotation(get(t, store, hr), releaseDeletedByCleanerAnnotation) {
+		t.Error("expected the annotation to be taken off after the conflict")
+	}
+	reconcileOnce(store, get(t, store, cluster).(*capi.Cluster), reconcileOptions{})
+	if markedByCleaner(get(t, store, cluster).(*capi.Cluster)) {
+		t.Error("expected the next pass not to take someone else's deletion for its own")
 	}
 }

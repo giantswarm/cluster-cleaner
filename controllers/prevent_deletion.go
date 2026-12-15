@@ -224,14 +224,17 @@ func (p *preventDeletionClearer) fresh(ctx context.Context, obj ctrlclient.Objec
 	return got, nil
 }
 
-// markedOnServer reports whether the cluster, as the API server has it, is marked.
-func (p *preventDeletionClearer) markedOnServer(ctx context.Context, cluster *capi.Cluster) (bool, error) {
+// serverCluster reads the cluster from the API server. It returns nil when it is gone.
+func (p *preventDeletionClearer) serverCluster(ctx context.Context, cluster *capi.Cluster) (*capi.Cluster, error) {
 	got, err := p.fresh(ctx, cluster)
 	if err != nil || got == nil {
-		return false, err
+		return nil, err
 	}
-	_, ok := got.GetAnnotations()[deletedByCleanerAnnotation]
-	return ok, nil
+	server, ok := got.(*capi.Cluster)
+	if !ok {
+		return nil, errors.Errorf("unable to read cluster %s/%s", cluster.Namespace, cluster.Name)
+	}
+	return server, nil
 }
 
 // annotateRelease sets releaseDeletedByCleanerAnnotation on the release to the time of
@@ -295,20 +298,8 @@ func markDeletedByCleaner(ctx context.Context, c ctrlclient.Client, cluster *cap
 	if err := c.Patch(ctx, cluster, ctrlclient.RawPatch(types.MergePatchType, patch)); err != nil {
 		return errors.Wrap(err, "unable to annotate cluster")
 	}
-	for k, v := range annotations {
-		setAnnotation(cluster, k, v)
-	}
+	// the patch updates cluster from the API server's answer, mark included
 	return nil
-}
-
-// setAnnotation sets an annotation on obj in memory.
-func setAnnotation(obj ctrlclient.Object, key, value string) {
-	annotations := obj.GetAnnotations()
-	if annotations == nil {
-		annotations = map[string]string{}
-	}
-	annotations[key] = value
-	obj.SetAnnotations(annotations)
 }
 
 // recordedOCIRepository returns the OCIRepository markDeletedByCleaner recorded.

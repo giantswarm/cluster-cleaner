@@ -51,9 +51,9 @@ Until the Cluster is gone, every minute once the Cluster is deleting (every 5 mi
 - retries deleting the OCIRepository with its ResourceSet and providers, and the ConfigMaps,
 - deletes the Cluster itself if the uninstall finished but left it, for example because something put its label back.
 
-It does all of this only while the release is deleting or after it is gone, never while it is live, suspended, GitOps-managed or rendered by a ResourceSet.
+It does all of this only while the release is deleting or after it is gone, never while it is live, suspended, GitOps-managed or rendered by a ResourceSet; once the Cluster is deleting, it then checks again hourly.
 
-It deletes a ResourceSet's providers before the ResourceSet, so a failure leaves something to retry from. It does nothing while an infrastructure or control plane object is GitOps-managed, and checks again hourly once the Cluster is deleting, every 5 minutes before that. It deletes the leftover Cluster CR only once the API server, not the cache, shows the release gone and every other leftover was retried. It stops as soon as the cluster gets `keep-until`, the ignore annotation or the Flux label, and 7 days after the mark, whether or not the Cluster is deleting yet.
+It deletes a ResourceSet's providers before the ResourceSet, so a failure leaves something to retry from. It does nothing while an infrastructure or control plane object is GitOps-managed, and checks again hourly once the Cluster is deleting, every 5 minutes before that. If it cannot read one of those objects, it touches nothing else on that pass and tries again. It deletes the leftover Cluster CR only once the API server, not the cache, shows the release gone and every other leftover was retried. It stops as soon as the cluster gets `keep-until`, the ignore annotation or the Flux label, and 7 days after the mark, whether or not the Cluster is deleting yet.
 
 Leftovers are only retried while the Cluster exists, as the cleaner adds no finalizer to it: an OCIRepository whose delete still fails when the Cluster is gone stays, with its label. With the switch off, the cleaner does not annotate the release, so if marking the Cluster fails it does not recognise the deletion as its own; there are no labels to remove then, only unlabelled leftovers.
 

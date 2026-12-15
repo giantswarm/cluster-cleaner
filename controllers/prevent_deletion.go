@@ -263,6 +263,14 @@ func (p *preventDeletionClearer) clusterBeforeDelete(ctx context.Context, cluste
 	return server, p.keepReason(server, "", nil), nil
 }
 
+// clusterKeptNow says why the cluster must be kept, read from the API server, or "". The
+// cleaner asks before it removes the first label, so a cluster kept by a rule the cache
+// has not seen yet keeps its labels, and again before the delete.
+func (p *preventDeletionClearer) clusterKeptNow(ctx context.Context, cluster *capi.Cluster) (string, error) {
+	_, reason, err := p.clusterBeforeDelete(ctx, cluster)
+	return reason, err
+}
+
 // annotateRelease sets releaseDeletedByCleanerAnnotation on the release to the time of
 // this attempt. While the cleaner may not remove the label it has no permission to
 // patch a HelmRelease, and skips it: the Cluster's mark is all it has then.

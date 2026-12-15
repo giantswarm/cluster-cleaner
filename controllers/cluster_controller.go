@@ -203,6 +203,18 @@ func deleteVintageCluster(ctx context.Context, log logr.Logger, client ctrlclien
 		log.Info(fmt.Sprintf("%s. Cluster will be ignored for deletion", reason))
 		return nil
 	}
+	// before the first label is removed: a rule the cache has not seen keeps the labels
+	reason, err := pd.clusterKeptNow(ctx, cluster)
+	if err != nil {
+		log.Error(err, "unable to get cluster")
+		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		return err
+	}
+	if reason != "" {
+		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		log.Info(fmt.Sprintf("%s. Cluster will be ignored for deletion", reason))
+		return nil
+	}
 	log.Info("Cluster is being deleted")
 	keep, err := pd.clearClusterObjects(ctx, log, client, cluster)
 	if err != nil {
@@ -214,8 +226,7 @@ func deleteVintageCluster(ctx context.Context, log logr.Logger, client ctrlclien
 		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
 		return nil
 	}
-	// a keep rule added since the start of the pass: read it again, and delete only
-	// while nothing changes
+	// a keep rule added since: read it again, and delete only while nothing changes
 	server, reason, err := pd.clusterBeforeDelete(ctx, cluster)
 	if err != nil {
 		log.Error(err, "unable to get cluster")
@@ -363,6 +374,15 @@ func deleteLeftoverCluster(ctx context.Context, log logr.Logger, client ctrlclie
 	}
 	if release != nil {
 		log.Info(fmt.Sprintf("%s/%s still exists. The Cluster CR stays", release.GetNamespace(), release.GetName()))
+		return nil
+	}
+	// before the first label is removed: a rule the cache has not seen keeps the labels
+	if reason, err := pd.clusterKeptNow(ctx, cluster); err != nil {
+		log.Error(err, "unable to get cluster")
+		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		return err
+	} else if reason != "" {
+		log.Info(fmt.Sprintf("%s. The Cluster CR the uninstall left stays", reason))
 		return nil
 	}
 	// only once every leftover was retried and the release is still gone
@@ -639,6 +659,17 @@ func deleteRelease(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd
 		log.Info(fmt.Sprintf("%s %s/%s is already being deleted", kind, obj.GetNamespace(), obj.GetName()))
 	}
 
+	// before the first label is removed: a rule the cache has not seen keeps the labels
+	if reason, err := pd.clusterKeptNow(ctx, cluster); err != nil {
+		log.Error(err, "unable to get cluster")
+		ErrorsTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		return releaseErrored, obj, err
+	} else if reason != "" {
+		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		log.Info(fmt.Sprintf("%s. Cluster will be ignored for deletion", reason))
+		return releaseIgnored, obj, nil
+	}
+
 	// Deleting the release uninstalls the chart, which deletes the Cluster CR it renders,
 	// and CAPI then deletes the infrastructure and control plane objects: all must lose
 	// the prevent-deletion label first, or Kyverno refuses the deletes.
@@ -690,6 +721,17 @@ func deleteRelease(ctx context.Context, log logr.Logger, c ctrlclient.Client, pd
 	if reason := releaseKeepReason(obj); reason != "" {
 		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
 		log.Info(fmt.Sprintf("%s %s/%s: %s. Cluster will be ignored for deletion", kind, obj.GetNamespace(), obj.GetName(), reason))
+		return releaseIgnored, obj, nil
+	}
+	if reason := pd.keepReason(nil, kind, obj); reason != "" {
+		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		log.Info(fmt.Sprintf("%s. Cluster will be ignored for deletion", reason))
+		return releaseIgnored, obj, nil
+	}
+	// the release was not deleting at the first read: someone else is deleting it now
+	if !obj.GetDeletionTimestamp().IsZero() {
+		IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+		log.Info(fmt.Sprintf("%s %s/%s is being deleted by someone else. Cluster will be ignored for deletion", kind, obj.GetNamespace(), obj.GetName()))
 		return releaseIgnored, obj, nil
 	}
 	server, reason, err := pd.clusterBeforeDelete(ctx, cluster)

@@ -672,8 +672,8 @@ func chartRefKey(obj ctrlclient.Object) (ctrlclient.ObjectKey, bool) {
 // chartRefOCIRepository returns the OCIRepository at key when it may be deleted with
 // the release: not one outside the cluster's namespace, not a GitOps-managed one, not a
 // labelled one while the cleaner may not remove the label, nor one a HelmRelease other
-// than release still references. It reads from the API server, and returns nil
-// otherwise.
+// than release still references. It reads from the API server. It returns nil for
+// one it keeps, for one that does not exist, and when a read fails.
 func chartRefOCIRepository(ctx context.Context, log logr.Logger, pd *preventDeletionClearer, cluster *capi.Cluster, release, key ctrlclient.ObjectKey) *sourcev1.OCIRepository {
 	// an OCIRepository outside the cluster's namespace is shared infrastructure
 	if key.Namespace != cluster.Namespace {

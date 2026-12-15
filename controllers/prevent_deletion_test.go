@@ -2715,6 +2715,12 @@ func TestPreventDeletionReferenceOnLaterPageKeepsOCIRepository(t *testing.T) {
 			}
 			o := (&ctrlclient.ListOptions{}).ApplyOptions(opts)
 			pages++
+			if o.Limit == 0 {
+				return errors.New("expected a paged list")
+			}
+			if pages > 2 {
+				return errors.New("expected the continue token to be passed")
+			}
 			var page []helmv2.HelmRelease
 			for _, item := range hrs.Items {
 				if (item.Name == testOther) == (o.Continue == "page-2") {
@@ -2729,8 +2735,11 @@ func TestPreventDeletionReferenceOnLaterPageKeepsOCIRepository(t *testing.T) {
 		},
 	})
 
-	reconcileOnce(store, cluster, reconcileOptions{apiReader: server})
+	res := reconcileOnce(store, cluster, reconcileOptions{apiReader: server})
 
+	if res.err != nil {
+		t.Fatalf("reconcile failed: %v", res.err)
+	}
 	if pages != 2 {
 		t.Fatalf("expected two pages to be read, got %d", pages)
 	}
@@ -2762,7 +2771,7 @@ func TestPreventDeletionDryRunReadsTheOCIRepositoryFromTheServer(t *testing.T) {
 	if n := countContaining(res.logs, "DryRun: would remove label", sourcev1.OCIRepositoryKind); n != 0 {
 		t.Errorf("expected dry run not to report a GitOps-managed OCIRepository, got %d lines", n)
 	}
-	if countContaining(res.logs, "DryRun: would remove label", "HelmRelease") == 0 {
-		t.Error("expected dry run to report the HelmRelease, so it reached the OCIRepository")
+	if countContaining(res.logs, "in OCIRepository. It will be kept") != 1 {
+		t.Error("expected dry run to keep the OCIRepository for its Flux label on the API server")
 	}
 }

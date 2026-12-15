@@ -38,6 +38,7 @@ const (
 	testVintageVersion = "5.1.1"
 	testChart          = "test-chart"
 	testTrue           = "true"
+	testOther          = "other"
 )
 
 var (
@@ -470,7 +471,7 @@ func TestPreventDeletionSharedInputProviderIsKept(t *testing.T) {
 	hr := protectedHelmRelease(nil)
 	oci := protectedOCIRepository(resourceSetOwner)
 	rs := resourceSet(testName, protected(nil), "shared")
-	other := resourceSet("other", protected(nil), "shared")
+	other := resourceSet(testOther, protected(nil), "shared")
 	rsip := inputProvider("shared", protected(nil))
 	c := newKyvernoClient(cluster, hr, oci, rs, other, rsip)
 
@@ -1048,7 +1049,7 @@ func TestPreventDeletionProviderMaybeReadElsewhereIsKept(t *testing.T) {
 			hr := protectedHelmRelease(nil)
 			oci := protectedOCIRepository(resourceSetOwner)
 			rs := resourceSet(testName, protected(nil), testName)
-			other := resourceSet("other", nil)
+			other := resourceSet(testOther, nil)
 			_ = unstructured.SetNestedMap(other.Object, tc.spec, "spec")
 			rsip := inputProvider(testName, protected(nil))
 			c := newKyvernoClient(cluster, hr, oci, rs, other, rsip)
@@ -2583,32 +2584,23 @@ func TestPreventDeletionDryRunDoesNotReadTheClusterFromTheServer(t *testing.T) {
 	}
 }
 
-func TestPreventDeletionFailedServerReadIsCounted(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		young bool
-		want  float64
-	}{
-		{name: "past its deletion time", want: 1},
-		{name: "before its deletion time", young: true, want: 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cluster := protectedCluster()
-			if tc.young {
-				cluster.CreationTimestamp = metav1.Time{Time: time.Now()}
-			}
-			c := newKyvernoClient(cluster, protectedHelmRelease(nil))
-			errs := counterValue(t, ErrorsTotal)
+func TestPreventDeletionFailedServerReadIsReturned(t *testing.T) {
+	cluster := protectedCluster()
+	hr := protectedHelmRelease(nil)
+	c := newKyvernoClient(cluster, hr)
+	errs := counterValue(t, ErrorsTotal)
 
-			res := reconcileOnce(c, cluster, reconcileOptions{apiReader: failingClusterReads(c)})
+	res := reconcileOnce(c, cluster, reconcileOptions{apiReader: failingClusterReads(c)})
 
-			if res.err == nil {
-				t.Error("expected the error to be returned, so controller-runtime retries with backoff")
-			}
-			if got := counterValue(t, ErrorsTotal) - errs; got != tc.want {
-				t.Errorf("expected deletion_errors_total to grow by %v, grew by %v", tc.want, got)
-			}
-		})
+	if res.err == nil {
+		t.Error("expected the error to be returned, so controller-runtime retries with backoff")
+	}
+	if deleted(t, c, hr) || !hasPreventDeletion(t, c, cluster) {
+		t.Error("expected nothing touched without the API server's copy of the Cluster")
+	}
+	// controller-runtime counts failed reconciles itself
+	if counterValue(t, ErrorsTotal) != errs {
+		t.Error("expected a failed Cluster read not to count as a deletion error")
 	}
 }
 
@@ -2629,7 +2621,11 @@ func TestPreventDeletionKeptOCIRepositoryListsNothing(t *testing.T) {
 	})
 
 	// with the switch off, the labelled OCIRepository is kept
-	reconcileOnce(c, cluster, reconcileOptions{switchOff: true})
+	res := reconcileOnce(c, cluster, reconcileOptions{switchOff: true})
+
+	if res.err != nil {
+		t.Fatalf("reconcile failed: %v", res.err)
+	}
 
 	if deleted(t, store, oci) {
 		t.Fatal("expected the labelled OCIRepository to be kept")
@@ -2650,7 +2646,7 @@ func TestPreventDeletionOCIRepositoryChecksReadTheServer(t *testing.T) {
 		}},
 		{name: "referenced by another HelmRelease", setup: func(oci *sourcev1.OCIRepository) []ctrlclient.Object {
 			other := protectedHelmRelease(nil)
-			other.Name = "other"
+			other.Name = testOther
 			return []ctrlclient.Object{other}
 		}},
 	} {
@@ -2679,7 +2675,7 @@ func TestPreventDeletionOCIRepositoryChecksReadTheServer(t *testing.T) {
 					if hrs, ok := list.(*helmv2.HelmReleaseList); ok {
 						kept := hrs.Items[:0]
 						for _, item := range hrs.Items {
-							if item.Name != "other" {
+							if item.Name != testOther {
 								kept = append(kept, item)
 							}
 						}
@@ -2695,5 +2691,78 @@ func TestPreventDeletionOCIRepositoryChecksReadTheServer(t *testing.T) {
 				t.Error("expected the OCIRepository the API server shows as kept to be left alone")
 			}
 		})
+	}
+}
+
+func TestPreventDeletionReferenceOnLaterPageKeepsOCIRepository(t *testing.T) {
+	cluster := markedDeletingCluster()
+	hr := protectedHelmRelease(nil)
+	hr.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	oci := protectedOCIRepository(nil)
+	other := protectedHelmRelease(nil)
+	other.Name = testOther
+	store := newKyvernoClient(cluster, hr, oci, other, protectedAWSCluster())
+	// the API server pages the list: the other reference is on the second page
+	pages := 0
+	server := interceptor.NewClient(store, interceptor.Funcs{
+		List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
+			hrs, ok := list.(*helmv2.HelmReleaseList)
+			if !ok {
+				return c.List(ctx, list, opts...)
+			}
+			if err := c.List(ctx, list, opts...); err != nil {
+				return err
+			}
+			o := (&ctrlclient.ListOptions{}).ApplyOptions(opts)
+			pages++
+			var page []helmv2.HelmRelease
+			for _, item := range hrs.Items {
+				if (item.Name == testOther) == (o.Continue == "page-2") {
+					page = append(page, item)
+				}
+			}
+			hrs.Items = page
+			if o.Continue == "" {
+				hrs.Continue = "page-2"
+			}
+			return nil
+		},
+	})
+
+	reconcileOnce(store, cluster, reconcileOptions{apiReader: server})
+
+	if pages != 2 {
+		t.Fatalf("expected two pages to be read, got %d", pages)
+	}
+	if deleted(t, store, oci) || !hasPreventDeletion(t, store, oci) {
+		t.Error("expected an OCIRepository referenced on a later page to be kept")
+	}
+}
+
+func TestPreventDeletionDryRunReadsTheOCIRepositoryFromTheServer(t *testing.T) {
+	cluster := protectedCluster()
+	hr := protectedHelmRelease(nil)
+	oci := protectedOCIRepository(map[string]string{fluxLabel: testKustomization})
+	store := newKyvernoClient(cluster, hr, oci)
+	// the cache has not seen the Flux label
+	cached := interceptor.NewClient(store, interceptor.Funcs{
+		Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+			if err := c.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if _, ok := obj.(*sourcev1.OCIRepository); ok {
+				obj.SetLabels(protected(nil))
+			}
+			return nil
+		},
+	})
+
+	res := reconcileOnce(cached, cluster, reconcileOptions{dryRun: true, apiReader: store})
+
+	if n := countContaining(res.logs, "DryRun: would remove label", sourcev1.OCIRepositoryKind); n != 0 {
+		t.Errorf("expected dry run not to report a GitOps-managed OCIRepository, got %d lines", n)
+	}
+	if countContaining(res.logs, "DryRun: would remove label", "HelmRelease") == 0 {
+		t.Error("expected dry run to report the HelmRelease, so it reached the OCIRepository")
 	}
 }

@@ -91,11 +91,9 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			if apierrors.IsNotFound(err) {
 				return ctrl.Result{}, nil
 			}
+			// not counted: it is not about deleting this cluster, and controller-runtime
+			// counts failed reconciles itself
 			log.Error(err, "unable to get cluster from the API server")
-			// count it only for a cluster the cleaner would act on, not for every cluster
-			if deletionTimeReached(cluster) || !cluster.DeletionTimestamp.IsZero() {
-				ErrorsTotal.WithLabelValues(req.Name, req.Namespace).Inc()
-			}
 			return ctrl.Result{}, errors.Wrap(err, "unable to get cluster")
 		}
 		cluster = server
@@ -672,8 +670,10 @@ func chartRefKey(obj ctrlclient.Object) (ctrlclient.ObjectKey, bool) {
 }
 
 // chartRefOCIRepository returns the OCIRepository at key when it may be deleted with
-// the release: not one outside the cluster's namespace, not a GitOps-managed one, nor
-// one a HelmRelease other than release still references. Otherwise it returns nil.
+// the release: not one outside the cluster's namespace, not a GitOps-managed one, not a
+// labelled one while the cleaner may not remove the label, nor one a HelmRelease other
+// than release still references. It reads from the API server, and returns nil
+// otherwise.
 func chartRefOCIRepository(ctx context.Context, log logr.Logger, pd *preventDeletionClearer, cluster *capi.Cluster, release, key ctrlclient.ObjectKey) *sourcev1.OCIRepository {
 	// an OCIRepository outside the cluster's namespace is shared infrastructure
 	if key.Namespace != cluster.Namespace {

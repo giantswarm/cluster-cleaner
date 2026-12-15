@@ -76,8 +76,8 @@ const (
 	// deletion, like the 7 days after which it leaves clusters alone
 	finishDeadline = 7 * 24 * time.Hour
 
-	// resourceSetListPageSize bounds how many ResourceSets one list call returns
-	resourceSetListPageSize = 50
+	// listPageSize bounds how many objects one uncached list call returns
+	listPageSize = 50
 
 	// keys of the references in a ResourceSet's spec.inputsFrom and spec.dependsOn
 	refKindKey = "kind"
@@ -548,7 +548,7 @@ func inputProviderStillRead(ctx context.Context, reader ctrlclient.Reader, rs *u
 	for {
 		list := &unstructured.UnstructuredList{}
 		list.SetGroupVersionKind(resourceSetListGVK)
-		if err := reader.List(ctx, list, ctrlclient.Limit(resourceSetListPageSize), ctrlclient.Continue(continueToken)); err != nil {
+		if err := reader.List(ctx, list, ctrlclient.Limit(listPageSize), ctrlclient.Continue(continueToken)); err != nil {
 			return false, errors.Wrap(err, "unable to list ResourceSets")
 		}
 		for i := range list.Items {
@@ -775,8 +775,8 @@ func (r *ClusterReconciler) logDryRunClears(ctx context.Context, log logr.Logger
 // logDryRunOCIRepository is logDryRunClears for the release's OCIRepository and the
 // ResourceSet that renders it.
 func (r *ClusterReconciler) logDryRunOCIRepository(ctx context.Context, log logr.Logger, pd *preventDeletionClearer, cluster *capi.Cluster, release, key ctrlclient.ObjectKey, would func(string, ctrlclient.Object)) {
-	oci := chartRefOCIRepository(ctx, log, r.Client, cluster, release, key)
-	if oci == nil || pd.keepReason(nil, sourcev1.OCIRepositoryKind, oci) != "" {
+	oci := chartRefOCIRepository(ctx, log, pd, cluster, release, key)
+	if oci == nil {
 		return
 	}
 	plan, err := planResourceSetDeletion(ctx, log, pd, oci)

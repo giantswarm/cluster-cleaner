@@ -2542,6 +2542,8 @@ func TestPreventDeletionServerOnlyMarkPastDeadlineStops(t *testing.T) {
 			cm := protectedUserConfig()
 			store := newKyvernoClient(cluster, hr, aws, cm)
 
+			ignored := counterValue(t, IgnoredTotal)
+
 			res := reconcileOnce(cachedWithout(store, deletedByCleanerAnnotation), cluster, reconcileOptions{apiReader: store})
 
 			if res.err != nil {
@@ -2550,43 +2552,90 @@ func TestPreventDeletionServerOnlyMarkPastDeadlineStops(t *testing.T) {
 			if !hasPreventDeletionLabel(get(t, store, aws)) || deleted(t, store, cm) || res.requeueAfter != 0 {
 				t.Error("expected the cleaner to stop on a mark it may no longer finish")
 			}
+			// without the server's mark it would count the release as someone else's
+			if counterValue(t, IgnoredTotal) != ignored {
+				t.Error("expected stopping a marked cluster to count nothing")
+			}
 		})
 	}
 }
 
-func TestPreventDeletionDryRunReadsOnlyTheCache(t *testing.T) {
-	cluster := protectedCluster()
-	c := newKyvernoClient(cluster, protectedHelmRelease(nil))
-	server := interceptor.NewClient(c, interceptor.Funcs{
+// failingClusterReads is a reader whose Cluster reads fail.
+func failingClusterReads(c ctrlclient.WithWatch) ctrlclient.WithWatch {
+	return interceptor.NewClient(c, interceptor.Funcs{
 		Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
-			return apierrors.NewServiceUnavailable("dry run must not read the API server")
+			if _, ok := obj.(*capi.Cluster); ok {
+				return apierrors.NewServiceUnavailable("try again")
+			}
+			return c.Get(ctx, key, obj, opts...)
 		},
 	})
+}
 
-	res := reconcileOnce(c, cluster, reconcileOptions{dryRun: true, apiReader: server})
+func TestPreventDeletionDryRunDoesNotReadTheClusterFromTheServer(t *testing.T) {
+	cluster := protectedCluster()
+	c := newKyvernoClient(cluster, protectedHelmRelease(nil))
+
+	res := reconcileOnce(c, cluster, reconcileOptions{dryRun: true, apiReader: failingClusterReads(c)})
 
 	if res.err != nil {
-		t.Errorf("expected dry run not to read the API server, got %v", res.err)
+		t.Errorf("expected dry run not to read the Cluster from the API server, got %v", res.err)
 	}
 }
 
 func TestPreventDeletionFailedServerReadIsCounted(t *testing.T) {
-	cluster := protectedCluster()
-	c := newKyvernoClient(cluster, protectedHelmRelease(nil))
-	server := interceptor.NewClient(c, interceptor.Funcs{
-		Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
-			return apierrors.NewServiceUnavailable("try again")
+	for _, tc := range []struct {
+		name  string
+		young bool
+		want  float64
+	}{
+		{name: "past its deletion time", want: 1},
+		{name: "before its deletion time", young: true, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := protectedCluster()
+			if tc.young {
+				cluster.CreationTimestamp = metav1.Time{Time: time.Now()}
+			}
+			c := newKyvernoClient(cluster, protectedHelmRelease(nil))
+			errs := counterValue(t, ErrorsTotal)
+
+			res := reconcileOnce(c, cluster, reconcileOptions{apiReader: failingClusterReads(c)})
+
+			if res.err == nil {
+				t.Error("expected the error to be returned, so controller-runtime retries with backoff")
+			}
+			if got := counterValue(t, ErrorsTotal) - errs; got != tc.want {
+				t.Errorf("expected deletion_errors_total to grow by %v, grew by %v", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestPreventDeletionKeptOCIRepositoryListsNothing(t *testing.T) {
+	cluster := markedDeletingCluster()
+	cluster.Labels = map[string]string{fluxHelmReleaseNameLabel: testName, fluxHelmReleaseNamespaceLabel: testNamespace}
+	cluster.Annotations[ociRepositoryAnnotation] = testNamespace + "/" + testChart
+	oci := protectedOCIRepository(nil)
+	store := newKyvernoClient(cluster, oci)
+	lists := 0
+	c := interceptor.NewClient(store, interceptor.Funcs{
+		List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
+			if _, ok := list.(*helmv2.HelmReleaseList); ok {
+				lists++
+			}
+			return c.List(ctx, list, opts...)
 		},
 	})
-	errs := counterValue(t, ErrorsTotal)
 
-	res := reconcileOnce(c, cluster, reconcileOptions{apiReader: server})
+	// with the switch off, the labelled OCIRepository is kept
+	reconcileOnce(c, cluster, reconcileOptions{switchOff: true})
 
-	if res.err == nil {
-		t.Error("expected the error to be returned, so controller-runtime retries with backoff")
+	if deleted(t, store, oci) {
+		t.Fatal("expected the labelled OCIRepository to be kept")
 	}
-	if got := counterValue(t, ErrorsTotal) - errs; got != 1 {
-		t.Errorf("expected deletion_errors_total to grow by 1, grew by %v", got)
+	if lists != 0 {
+		t.Errorf("expected no HelmRelease list for an OCIRepository that is kept anyway, got %d", lists)
 	}
 }
 

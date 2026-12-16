@@ -313,6 +313,16 @@ func ownDeletion(obj ctrlclient.Object) (time.Time, bool) {
 	return at, since >= -ownDeletionWindow && since <= ownDeletionWindow
 }
 
+// countIgnored counts a cluster the cleaner leaves alone in deletion_ignored_total,
+// unless the cleaner marked it: it counted that cluster when it deleted its release, and
+// does not count it as ignored again, whatever keeps it afterwards.
+func countIgnored(cluster *capi.Cluster) {
+	if markedByCleaner(cluster) {
+		return
+	}
+	IgnoredTotal.WithLabelValues(cluster.Name, cluster.Namespace).Inc()
+}
+
 // markedByCleaner reports whether the cleaner deleted, or started deleting, the
 // cluster's release.
 func markedByCleaner(cluster *capi.Cluster) bool {

@@ -224,6 +224,45 @@ func (p *preventDeletionClearer) fresh(ctx context.Context, obj ctrlclient.Objec
 	return got, nil
 }
 
+// serverCluster reads the cluster from the API server. It returns nil when it is gone.
+func (p *preventDeletionClearer) serverCluster(ctx context.Context, cluster *capi.Cluster) (*capi.Cluster, error) {
+	got, err := p.fresh(ctx, cluster)
+	if err != nil || got == nil {
+		return nil, err
+	}
+	server, ok := got.(*capi.Cluster)
+	if !ok {
+		return nil, errors.Errorf("unable to read cluster %s/%s", cluster.Namespace, cluster.Name)
+	}
+	return server, nil
+}
+
+// deleteUnchanged deletes obj only while it still has the resource version it has now. A
+// change since the read, such as a keep-until label, an ignore annotation, a Flux label
+// or a suspend, makes the API server answer with a conflict instead of deleting it.
+func deleteUnchanged(ctx context.Context, c ctrlclient.Client, obj ctrlclient.Object) error {
+	rv := obj.GetResourceVersion()
+	return c.Delete(ctx, obj,
+		ctrlclient.PropagationPolicy(metav1.DeletePropagationBackground),
+		ctrlclient.Preconditions{ResourceVersion: &rv})
+}
+
+// clusterBeforeDelete reads the cluster from the API server right before the cleaner
+// deletes it, after the keep rules were read at the start of the pass and the labels
+// removed since. It returns nil when the cluster is gone, and why it must be kept now
+// when a rule was added in between. The caller deletes the returned copy with
+// deleteUnchanged, so a change after this read stops the delete too.
+func (p *preventDeletionClearer) clusterBeforeDelete(ctx context.Context, cluster *capi.Cluster) (*capi.Cluster, string, error) {
+	server, err := p.serverCluster(ctx, cluster)
+	if err != nil || server == nil {
+		return nil, "", err
+	}
+	if reason := clusterKeepReason(server); reason != "" {
+		return server, reason, nil
+	}
+	return server, p.keepReason(server, "", nil), nil
+}
+
 // annotateRelease sets releaseDeletedByCleanerAnnotation on the release to the time of
 // this attempt. While the cleaner may not remove the label it has no permission to
 // patch a HelmRelease, and skips it: the Cluster's mark is all it has then.
@@ -237,6 +276,19 @@ func (p *preventDeletionClearer) annotateRelease(ctx context.Context, c ctrlclie
 		return errors.Wrapf(err, "unable to annotate %s %s/%s", kind, obj.GetNamespace(), obj.GetName())
 	}
 	return nil
+}
+
+// unannotateRelease takes releaseDeletedByCleanerAnnotation off a release the cleaner
+// annotated but then did not delete, so a later pass does not take someone else's deletion
+// of it for the cleaner's own. It is best effort: a failure is only logged.
+func (p *preventDeletionClearer) unannotateRelease(ctx context.Context, log logr.Logger, c ctrlclient.Client, obj ctrlclient.Object) {
+	if !p.on() {
+		return
+	}
+	patch := fmt.Appendf(nil, `{"metadata":{"annotations":{%q:null}}}`, releaseDeletedByCleanerAnnotation)
+	if err := c.Patch(ctx, obj, ctrlclient.RawPatch(types.MergePatchType, patch)); err != nil && !apierrors.IsNotFound(err) {
+		log.Error(err, fmt.Sprintf("unable to remove the annotation %s from %s/%s", releaseDeletedByCleanerAnnotation, obj.GetNamespace(), obj.GetName()))
+	}
 }
 
 // ownDeletion reports whether the release's deletion is the cleaner's: it is deleting

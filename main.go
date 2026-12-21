@@ -56,9 +56,13 @@ func main() {
 	var metricsAddr string
 	var probeAddr string
 	var dryRun bool
+	var clearPreventDeletion bool
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&dryRun, "dry-run", false, "Enable dry-run.")
+	flag.BoolVar(&clearPreventDeletion, "clear-prevent-deletion", false,
+		"Remove the giantswarm.io/prevent-deletion label from a cluster's resources right before deleting them. "+
+			"Only for installations where test clusters get the label by default.")
 	opts := zap.Options{
 		Development: false,
 	}
@@ -89,6 +93,9 @@ func main() {
 		Log:    ctrl.Log.WithName("controllers").WithName("Cluster"),
 		Scheme: mgr.GetScheme(),
 		DryRun: dryRun,
+
+		APIReader:            mgr.GetAPIReader(),
+		ClearPreventDeletion: clearPreventDeletion,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Cluster")
 		os.Exit(1)

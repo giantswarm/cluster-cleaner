@@ -50,9 +50,18 @@ var (
 		},
 		counterLabels,
 	)
+	PreventDeletionClearedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: metricNamespace,
+			Subsystem: metricSubsystem,
+			Name:      "prevent_deletion_cleared_total",
+			Help:      "Number of giantswarm.io/prevent-deletion labels removed from cluster resources before deleting them",
+		},
+		counterLabels,
+	)
 )
 
 func init() {
 	// Register custom metrics with the global prometheus registry
-	metrics.Registry.MustRegister(PendingTotal, ErrorsTotal, SuccessTotal, IgnoredTotal)
+	metrics.Registry.MustRegister(PendingTotal, ErrorsTotal, SuccessTotal, IgnoredTotal, PreventDeletionClearedTotal)
 }
